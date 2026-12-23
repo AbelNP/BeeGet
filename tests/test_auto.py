@@ -107,9 +107,9 @@ def put(w, link, folder=None, purpose=""):
 def test_batches_are_read_one_after_another(w, monkeypatch):
     monkeypatch.setattr(w, "check_space", lambda t: t)
     put(w, A, purpose="甲"); put(w, B, purpose="乙"); put(w, C, purpose="丙")
-    assert len(w.calls) == 1 and "3" in w.s_scan.text() and [x for x, _ in w.vault.reading] == [A, B, C] and w.blocking()
+    assert len(w.calls) == 1 and "0 / 3" in w.s_scan.text() and [x for x, _ in w.vault.reading] == [A, B, C] and w.blocking()
     w.on_analyzed([task(A)], []); QApplication.processEvents()
-    assert len(w.calls) == 2 and "2" in w.s_scan.text() and [x for x, _ in w.vault.reading] == [B, C]
+    assert len(w.calls) == 2 and "1 / 3" in w.s_scan.text() and [x for x, _ in w.vault.reading] == [B, C]
     w.on_analyzed([], [(B, "x", "password")]); QApplication.processEvents()
     w.on_analyzed([task(C)], []); QApplication.processEvents()
     assert {t.link: (t.memo, bool(t.lock)) for t in w.engine.tasks} == {A: ("甲", False), B: ("乙", True), C: ("丙", False)} and not w.s_scan.text() and not w.scanning
@@ -118,7 +118,7 @@ def test_batches_are_read_one_after_another(w, monkeypatch):
 
 def test_cancel_returns_every_batch(w):
     put(w, A); put(w, B)
-    w.s_scan.linkActivated.emit("#")
+    w.reading.stops[1].click()
     assert [x for x, _ in w.adder.pairs()] == [A, B] and w.adder.isVisible() and not w.scanning and not w.queue and not w.s_scan.text()
     w.on_analyzed([task(A)], []); assert not w.engine.tasks     # 取消後才送達的結果不算
 
@@ -383,3 +383,52 @@ def test_download_password_with_spaces(w):
     M.take_links(B + "\n下載密碼：d 1 解壓縮密碼：z 9"); assert M.link_keys[B] == "d 1"
     assert M.parse_links(B + "\n下載密碼：d 1 解壓縮密碼：z 9") == [(B, "z 9")] and M.message_passwords("下載密碼：d 1 解壓縮密碼：z 9") == ["z 9"]
     w.on_copied(C); w.on_copied("提取碼：a b"); assert M.link_keys[C] == "a b"
+
+
+def test_reading_is_visible(w):
+    """清單空白時在正中央，有檔案時在上方一列；進度包括排隊中的批次。"""
+    w.settings.setValue("auto", False); assert w.stack.currentIndex() == 0
+    w.open_adder().add_pairs([(A, ""), (B, "")]); w.submit()
+    assert w.stack.currentWidget() is w.reading.page and w.reading.strip.isHidden() and "0 / 2" in w.reading.big.text()
+    w.on_reading(1, 4, 1); assert "1 / 2" in w.reading.big.text() and "4" in w.reading.big_note.text() and "重試" in w.reading.big_note.text() and w.reading.bars[0].value() == 1
+    w.open_adder().add_pairs([(C, "")]); w.submit(); assert "1 / 3" in w.reading.big.text()
+    w.engine.tasks = [task()]; w.engine.changed.emit(); w.refresh()
+    assert w.stack.currentIndex() == 1 and not w.reading.strip.isHidden() and "1 / 3" in w.s_scan.text()
+    w.engine.tasks = []; w.cancel_scan(); w.refresh()
+    assert w.stack.currentIndex() == 0 and w.reading.strip.isHidden() and not w.s_scan.text() and [x for x, _ in w.adder.pairs()] == [A, B, C]
+    w.on_reading(2, 9, 0); assert not w.s_scan.text()               # 取消後才到的進度不算
+
+
+def test_reads_several_links_at_once(monkeypatch):
+    e = E.Engine(); e.timer.stop(); now, most, lock, seen, got = [0], [0], threading.Lock(), [], []
+
+    def files(xh, pw=None):
+        with lock:
+            now[0] += 1; most[0] = max(most[0], now[0])
+        time.sleep(.05 if xh[0] != "A" else .2)
+        with lock:
+            now[0] -= 1
+        if xh[0] == "C":
+            raise E.SiteError(-9)
+        return [{"handle": "h" + xh[0], "key": [0] * 8, "size": 5, "time": 0, "dirs": [], "name": xh[0]}], None
+    monkeypatch.setattr(e.client, "files", files); monkeypatch.setattr(e.client, "info", lambda xh: {})
+    e.reading.connect(lambda *a: seen.append(a)); e.analyzed.connect(lambda *a: got.append(a))
+    links = ["https://transfer.it/t/" + c * 12 for c in "ABCDEFG"]
+    e.analyze([(x, "") for x in links], None, "/x")
+    end = time.time() + 5
+    while not got and time.time() < end:
+        QApplication.processEvents(); time.sleep(.01)
+    tasks, errors = got[0]
+    assert most[0] == E.READERS and [t.link for t in tasks] == [x for x in links if "CCC" not in x]     # 順序不變
+    assert [x[0] for x in errors] == [links[2]] and seen[-1] == (7, 6, 0) and [x[0] for x in seen] == list(range(1, 8))
+    e.analyze([(links[0], "")], None, "/x"); e.cancel_analyze(); time.sleep(.3); QApplication.processEvents(); assert len(got) == 1
+    got.clear(); e.analyze([], None, "/x"); time.sleep(.1); QApplication.processEvents(); assert got == [([], [])]
+
+
+def test_history_window_size_per_tab(w):
+    d = M.HistoryDialog(w, w.engine, 0); d.show(); QApplication.processEvents()
+    small = d.size(); assert small.width() < 800 and small.height() < 520
+    d.tabs.setCurrentIndex(1); assert d.width() >= 780 and d.height() > 520
+    d.tabs.setCurrentIndex(0); assert d.size() == small
+    d.resize(740, 500); d.reject()
+    assert M.HistoryDialog(w, w.engine, 0).size() == M.QSize(740, 500) and M.HistoryDialog(w, w.engine).height() > 520

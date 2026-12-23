@@ -24,7 +24,7 @@ from PySide6.QtGui import (QAction, QColor, QCursor, QDesktopServices, QFont, QG
 from PySide6.QtNetwork import QLocalServer, QLocalSocket, QNetworkInformation
 from PySide6.QtWidgets import (QInputDialog, QApplication, QTextBrowser, QCheckBox, QComboBox, QCompleter, QDateTimeEdit, QDoubleSpinBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel,
-                               QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,                                QPushButton, QRadioButton, QSpinBox, QSplitter, QStackedWidget,
+                               QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,                                QPushButton, QRadioButton, QSpinBox, QSplitter, QStackedWidget,
                                QStyledItemDelegate, QSystemTrayIcon, QTabWidget, QTableView, QTableWidget, QTableWidgetItem, QTimeEdit,
                                QAbstractItemView, QToolBar, QToolTip, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
@@ -1911,7 +1911,7 @@ class DayChart(QWidget):
     def __init__(self, stats, span=30):
         super().__init__()
         self.stats = stats
-        self.setMinimumHeight(180)
+        self.setMinimumHeight(140)
         self.setMouseTracking(True)
         self.show_span(span)
 
@@ -1984,19 +1984,51 @@ class DayChart(QWidget):
                 p.drawRoundedRect(QRectF(left + i * step + (step - wide) / 2, base - h, wide, h + 8), 4, 4)
 
 
+class Reading:
+    """讀取連結的進度。同一份內容有兩種樣子：清單空白時在正中央，有檔案時是清單上方的一列。"""
+
+    def __init__(self, cancel):
+        self.page = QWidget(objectName="empty"); self.page.setAttribute(Qt.WA_StyledBackground)
+        self.strip = QFrame(objectName="reading")
+        self.big, self.title = QLabel(objectName="emptyTitle", alignment=Qt.AlignCenter), QLabel()
+        self.big_note, self.note = QLabel(objectName="hint", alignment=Qt.AlignCenter), QLabel(objectName="hint")
+        self.bars = [QProgressBar(objectName="reading", textVisible=False) for _ in range(2)]
+        self.stops = [QPushButton(tr("取消讀取")), QPushButton(tr("取消"))]
+        for b in self.stops:
+            b.setToolTip(tr("還沒加入清單的連結會放回新增視窗"))
+            b.clicked.connect(lambda: cancel())
+        self.stops[0].setMinimumWidth(140); self.bars[0].setFixedWidth(340)
+        box = QVBoxLayout(self.page); box.addStretch(); box.addWidget(self.big); box.addSpacing(8)
+        box.addWidget(self.bars[0], 0, Qt.AlignCenter); box.addSpacing(8); box.addWidget(self.big_note)
+        box.addSpacing(10); box.addWidget(self.stops[0], 0, Qt.AlignCenter); box.addStretch()
+        row = QHBoxLayout(self.strip); row.setContentsMargins(14, 8, 10, 8); row.setSpacing(14)
+        row.addWidget(self.title); row.addWidget(self.bars[1], 1); row.addWidget(self.note); row.addWidget(self.stops[1])
+        self.strip.hide()
+
+    def show(self, done, total, files, waiting, now):
+        text = tr("正在讀取連結　{0} / {1}", done, total) if total else ""
+        found = tr("已找到 {0} 個檔案", files) if files else ""
+        retry = tr("{0} 個連結連線不順，正在重試", waiting) if waiting else ""
+        self.big.setText(text); self.title.setText(text)
+        self.note.setText(retry or found)
+        self.big_note.setText(tr("，").join(x for x in (found, retry or (tr("讀完就會自動開始下載") if now else tr("讀完就會加入清單"))) if x))
+        for b in self.bars:
+            b.setRange(0, max(total, 1)); b.setValue(done)
+
+
 class HistoryDialog(QDialog):
     """下載過的檔案，可以搜尋；上方顯示統計。"""
+    SIZES = {0: QSize(700, 460), 1: QSize(900, 680)}       # 統計、下載紀錄
     ROWS = 1000                         # 一次最多顯示幾筆，太多時請使用者縮小範圍
 
     def __init__(self, parent, engine, tab=1):
         super().__init__(parent)
         self.engine = engine
         self.setWindowTitle(tr("統計與下載紀錄"))
-        self.resize(900, 680)
-        outer = QVBoxLayout(self); outer.setContentsMargins(16, 14, 16, 14)
+        outer = QVBoxLayout(self); outer.setContentsMargins(12, 10, 12, 10)
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs)
-        page = QWidget(); box = QVBoxLayout(page); box.setContentsMargins(18, 16, 18, 16); box.setSpacing(12)
+        page = QWidget(); box = QVBoxLayout(page); box.setContentsMargins(14, 10, 14, 10); box.setSpacing(8)
         self.tabs.addTab(page, tr("統計"))
         self.numbers = []
 
@@ -2006,7 +2038,7 @@ class HistoryDialog(QDialog):
             line = QHBoxLayout(); line.setSpacing(8)
             for name, value, note, tip in items:
                 tile = QFrame(objectName="tile"); cell = QVBoxLayout(tile)
-                cell.setContentsMargins(14, 10, 14, 10); cell.setSpacing(1)
+                cell.setContentsMargins(12, 6, 12, 6); cell.setSpacing(0)
                 number = QLabel(value, objectName="number"); tile.setToolTip(tip)
                 cell.addWidget(QLabel(name, objectName="hint")); cell.addWidget(number); cell.addWidget(QLabel(note, objectName="hint"))
                 line.addWidget(tile, 1)
@@ -2073,8 +2105,30 @@ class HistoryDialog(QDialog):
         self.b_link.clicked.connect(lambda: QGuiApplication.clipboard().setText("\n".join(self.links(self.chosen()))))
         self.b_open.clicked.connect(self.show_file); self.b_del.clicked.connect(self.delete); self.b_all.clicked.connect(self.clear)
         t.doubleClicked.connect(lambda ix: self.edit_purpose() if ix.column() == 1 else self.show_file())
+        self.tab = tab
+        self.resize(self.size_of(tab))
+        self.tabs.currentChanged.connect(self.fit)
+        self.finished.connect(lambda _: self.keep_size())
         close.clicked.connect(self.accept)
         self.fill()
+
+    def size_of(self, tab):
+        """這一頁上次的大小，或預設大小；不超出螢幕。"""
+        size = self.parent().settings.value(f"history_size_{tab}", self.SIZES[tab])
+        size = size if isinstance(size, QSize) and size.isValid() else self.SIZES[tab]
+        return size.boundedTo(self.screen().availableGeometry().size())
+
+    def keep_size(self):
+        self.parent().settings.setValue(f"history_size_{self.tab}", self.size())
+
+    def fit(self, tab):
+        """切換分頁時換成那一頁的大小，中心位置不變，也不會跑出螢幕。"""
+        self.keep_size()
+        self.tab = tab
+        middle, area = self.geometry().center(), self.screen().availableGeometry()
+        self.resize(self.size_of(tab))
+        spot = middle - self.rect().center()
+        self.move(max(area.left(), min(spot.x(), area.right() - self.width())), max(area.top() + 32, min(spot.y(), area.bottom() - self.height())))
 
     def show_span(self, span):
         self.parent().settings.setValue("stats_span", span)
@@ -2366,6 +2420,8 @@ class MainWindow(QMainWindow):
         self.network = None
         if QNetworkInformation.loadBackendByFeatures(QNetworkInformation.Feature.Metered):
             self.network = QNetworkInformation.instance()
+        self.mode = "now"
+        self.read_now, self.read_before = (0, 0, 0), [0, 0]     # 這一批和先前各批的讀取進度
         self.scanning = False           # 有一批連結正在讀取，或正在確認要不要加入
         self.analyzing = False          # 還在讀取
         self.queue = []                 # 等著讀取的其他批
@@ -2402,6 +2458,7 @@ class MainWindow(QMainWindow):
         self._body()
         self._status()
         engine.analyzed.connect(self.on_analyzed)
+        engine.reading.connect(self.on_reading)
         engine.links_checked.connect(self.on_links_checked)
         engine.site_changed.connect(self.on_site_changed)
         self.news.connect(self.on_news)
@@ -2624,7 +2681,11 @@ class MainWindow(QMainWindow):
         self.e_hint = QLabel(objectName="hint", alignment=Qt.AlignCenter); e.addWidget(self.e_hint)
         b = QPushButton(tr("新增下載"), default=True); b.clicked.connect(self.add); b.setMinimumWidth(140)
         e.addSpacing(10); e.addWidget(b, 0, Qt.AlignCenter); e.addStretch()
-        self.stack = QStackedWidget(); self.stack.addWidget(empty); self.stack.addWidget(v)
+        self.reading = Reading(self.cancel_scan)
+        self.s_scan = self.reading.title
+        self.stack = QStackedWidget()
+        for w in (empty, v, self.reading.page):
+            self.stack.addWidget(w)
 
         self.log = QTableWidget(0, 2)
         self.log.setHorizontalHeaderLabels([tr("時間"), tr("訊息")])
@@ -2650,7 +2711,7 @@ class MainWindow(QMainWindow):
         self.b_log.setFocusPolicy(Qt.NoFocus)
         self.b_log.clicked.connect(lambda: self.show_details(self.log.isHidden()))
         upper = QWidget(); ul = QVBoxLayout(upper); ul.setContentsMargins(0, 0, 0, 0); ul.setSpacing(6)
-        ul.addWidget(self.find); ul.addWidget(self.stack, 1); ul.addWidget(self.b_log)
+        ul.addWidget(self.find); ul.addWidget(self.reading.strip); ul.addWidget(self.stack, 1); ul.addWidget(self.b_log)
         right.addWidget(upper); right.addWidget(self.log)
         right.setStretchFactor(0, 1); right.setSizes([440, 140])
         self.vsplit, self.log_sizes = right, [440, 140]
@@ -2707,12 +2768,10 @@ class MainWindow(QMainWindow):
         self.s_hold.linkActivated.connect(self.on_hold_link)
         self.s_fail = QLabel()
         self.s_fail.linkActivated.connect(lambda _: self.retry_failed())
-        self.s_scan = QLabel()
-        self.s_scan.linkActivated.connect(lambda _: self.cancel_scan())
         self.s_undo = QLabel()
         self.s_undo.linkActivated.connect(lambda _: self.undo())
         # 需要留意的事放在狀態列上方獨立一行，沒有事就不顯示，也不會和狀態列的文字擠在一起
-        self.tips = [self.s_scan, self.s_fail, self.s_space, self.s_quota, self.s_hold, self.s_rest, self.s_undo]
+        self.tips = [self.s_fail, self.s_space, self.s_quota, self.s_hold, self.s_rest, self.s_undo]
         row = QHBoxLayout(self.tip_bar); row.setContentsMargins(14, 5, 14, 5); row.setSpacing(28)
         for w in self.tips:
             w.setMinimumWidth(1)            # 視窗很窄時可以縮，不要把視窗撐大
@@ -2872,7 +2931,7 @@ class MainWindow(QMainWindow):
             it.setHidden(not n and state not in (None, RUN, DONE) and it is not self.tree.currentItem())
             it.setForeground(0, QColor(color("text" if n else "gray")))
             it.setForeground(1, QColor(color("gray" if not n or state not in (FAIL, X_FAIL) else "red")))
-        self.stack.setCurrentIndex(1 if tasks else 0)
+        self.show_page()
         pool = sel or tasks
         self.a_start.setEnabled(any(t.state in (PAUSE, FAIL) and not t.lock for t in pool))
         self.a_key.setEnabled(any(t.lock for t in sel))
@@ -3369,14 +3428,31 @@ class MainWindow(QMainWindow):
         self.scan(b.get("passwords") or [(link, link_keys.get(link, "")) for link in self.items])
 
     def show_scan(self):
-        """在清單下方顯示還在讀取幾個連結。"""
-        n = (len(self.items or self.unlocking) if self.analyzing else 0) + sum(len(b["items"] or b["unlocking"]) for b in self.queue)
-        self.s_scan.setText(tr("正在讀取 {0} 個連結…　<a href=\"#\" style=\"color:{1}\">取消</a>", n, color("blue")) if n else "")
-        self.show_tips()
+        """顯示讀取連結的進度，包括排隊中的批次。"""
+        now = len(self.items or self.unlocking) if self.analyzing else 0
+        n = now + sum(len(b["items"] or b["unlocking"]) for b in self.queue)
+        if not n:
+            self.read_before = [0, 0]
+        done, files, waiting = self.read_now if now else (0, 0, 0)
+        before, found = self.read_before
+        self.reading.show(before + done, before + n if n else 0, found + files, waiting, self.mode == "now")
+        self.show_page()
+
+    def show_page(self):
+        """清單空白時顯示提示或讀取進度；清單有檔案時，讀取進度放在上方一列。"""
+        tasks, busy = bool(self.engine.tasks), bool(self.s_scan.text())
+        self.stack.setCurrentIndex(1 if tasks else 2 if busy else 0)
+        self.reading.strip.setVisible(tasks and busy)
+
+    def on_reading(self, *state):
+        if self.analyzing and not self.quitting:
+            self.read_now = state
+            self.show_scan()
 
     def scan(self, items):
         """在背景讀取連結；items：[(連結, 下載密碼)]。"""
         self.scanning = self.analyzing = True
+        self.read_now = (0, 0, 0)
         self.show_scan()
         folder, expiry = self.place
         self.engine.analyze(items, expiry, folder)
@@ -3869,6 +3945,7 @@ class MainWindow(QMainWindow):
         if self.quitting or not self.analyzing:
             return
         self.analyzing = False
+        self.read_before = [self.read_before[0] + len(self.items or self.unlocking), self.read_before[1] + len(tasks)]
         self.show_scan()
         # 選檔與警告對話框會運行巢狀事件迴圈；處理完成前禁止另一批覆寫 self.items。
         try:

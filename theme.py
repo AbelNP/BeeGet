@@ -63,7 +63,10 @@ QTabWidget::pane { border: 1px solid @line; background: @card; top: -1px; }
 QTabBar::tab { padding: 8px 16px; border: 1px solid transparent; color: @soft; }
 QTabBar::tab:selected { background: @card; border-color: @line; border-bottom-color: @card; color: @blue; }
 QLabel#section { color: @text; font-weight: bold; padding-top: 4px; }
-QLabel#emptyTitle { font-size: 20px; color: @text; } QLabel#hint { color: @gray; } QLabel#number { font-size: 22px; font-weight: bold; color: @text; }
+QFrame#reading { background: @card; border: 1px solid @blue; border-radius: 6px; }
+QProgressBar#reading { background: @hover; border: none; border-radius: 4px; min-height: 8px; max-height: 8px; }
+QProgressBar#reading::chunk { background: @blue; border-radius: 4px; }
+QLabel#emptyTitle { font-size: 20px; color: @text; } QLabel#hint { color: @gray; } QLabel#number { font-size: 16px; font-weight: bold; color: @text; }
 """
 
 # 輸入框、選單、方塊和捲軸：Fusion 內建的樣式和其他元件不搭，深色時外框也幾乎看不見

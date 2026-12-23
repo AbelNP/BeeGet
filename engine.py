@@ -46,6 +46,9 @@ KEEP_LOG = 20               # 重開程式後，每個檔案保留最近幾筆�
 NET_WAIT = (5, 10, 20, 30)   # 斷網時，隔幾秒再試一次；之後固定用最後一個
 RESERVED = re.compile(r"^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$", re.I)
 
+READERS = 3                     # 同時讀取幾個連結；太多會被網站限制
+
+
 class Stopped(Exception):
     pass
 
@@ -400,7 +403,9 @@ class Engine(QObject):
     links_checked = Signal(dict)     # {連結: (結果, 說明)}，結果為 ok／gone／unknown
     site_changed = Signal()          # 網站回應格式和預期不同
     analyzed = Signal(list, list)    # (任務清單, [(連結, 原因, 種類)]，種類為 password／gone／retry)
+    reading = Signal(int, int, int)  # 讀取連結的進度：(讀完幾個連結, 找到幾個檔案, 幾個正在等待重試)
     changed = Signal()
+    _progress = Signal(int, int, int, int)     # (批次, 同 reading)
     _analysis_ready = Signal(int, list, list)  # 背景結果先在主執行緒再次確認批次
     _finished = Signal(object, object, str)     # (任務, 停止旗標, 結果狀態)
     _x_finished = Signal(object)
@@ -460,6 +465,7 @@ class Engine(QObject):
         self.unread = set()          # 開啟時讀不到的資料檔：tasks、history、stats
         self.history = {}            # {檔案代碼: [檔名, 大小, 完成時間]}
         self._analysis_ready.connect(self._deliver_analysis, Qt.QueuedConnection)
+        self._progress.connect(self._deliver_progress)
         self._finished.connect(self._on_finished)
         self._x_finished.connect(self._on_extracted)
         self._checked.connect(self._on_checked)
@@ -498,25 +504,50 @@ class Engine(QObject):
         t.exists, t.done = False, min(size_of(t.part) or 0, t.size)
 
     def analyze(self, items, expiry, folder):
-        """items：[(連結, 下載密碼)]，密碼可以是空字串"""
+        """items：[(連結, 下載密碼)]，密碼可以是空字串。同時讀取幾個，結果仍照原本的順序。"""
         self._scan += 1
-        scan = self._scan
+        scan, items = self._scan, list(items)
+        found, errors = [[] for _ in items], [None] * len(items)
+        todo, lock, state = list(range(len(items)))[::-1], threading.Lock(), {"done": 0, "files": 0, "wait": 0}
 
-        def work():
-            tasks, errors = [], []
-            for link, password in items:
-                if scan != self._scan:
-                    return
+        def report(**more):
+            with lock:
+                for k, n in more.items():
+                    state[k] += n
+                if scan == self._scan:
+                    self._progress.emit(scan, state["done"], state["files"], state["wait"])
+
+        def read():
+            while scan == self._scan:
+                with lock:
+                    if not todo:
+                        return
+                    i = todo.pop()
+                link, password = items[i]
                 try:
-                    tasks += self._list(link, password, expiry, folder, scan)
+                    found[i] = self._list(link, password, expiry, folder, scan, report)
                 except Exception as e:
                     code = getattr(e, "code", None)
                     kind = "password" if code == PASSWORD else "gone" if code in PERMANENT else "retry"
-                    errors.append((link, explain(e), kind))
+                    errors[i] = (link, explain(e), kind)
                     self._report(e)
+                report(done=1, files=len(found[i]))
+
+        def work():
+            helpers = [threading.Thread(target=read, daemon=True) for _ in range(min(READERS, len(items)) - 1)]
+            for h in helpers:
+                h.start()
+            read()
+            for h in helpers:
+                h.join()
             if scan == self._scan:
-                self._analysis_ready.emit(scan, tasks, errors)
+                self._analysis_ready.emit(scan, [t for ts in found for t in ts], [e for e in errors if e])
         threading.Thread(target=work, daemon=True).start()
+
+    @Slot(int, int, int, int)
+    def _deliver_progress(self, scan, *state):
+        if scan == self._scan and not self.closing.is_set():
+            self.reading.emit(*state)
 
     @Slot(int, list, list)
     def _deliver_analysis(self, scan, tasks, errors):
@@ -527,7 +558,7 @@ class Engine(QObject):
     def cancel_analyze(self):
         self._scan += 1
 
-    def _list(self, link, password, expiry, folder, scan=None):
+    def _list(self, link, password, expiry, folder, scan=None, report=lambda **_: None):
         scan = self._scan if scan is None else scan
         xh = Client.parse(link)
         pw = None
@@ -542,10 +573,14 @@ class Engine(QObject):
                     continue
                 if code in PERMANENT or attempt == 3:
                     raise
-                for _ in range(10 * 2 * 2**attempt):
-                    if scan != self._scan:
-                        raise Stopped
-                    time.sleep(0.1)
+                report(wait=1)
+                try:
+                    for _ in range(10 * 2 * 2**attempt):
+                        if scan != self._scan:
+                            raise Stopped
+                        time.sleep(0.1)
+                finally:
+                    report(wait=-1)
         info = self.client.info(xh)
         now, e = time.time(), info.get("e")
         if not expiry and isinstance(e, (int, float)) and now < e < now + 11 * 365 * 86400:
