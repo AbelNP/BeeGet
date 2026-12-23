@@ -202,7 +202,7 @@ def test_slow_down_while_in_use(w, monkeypatch):
     idle[0] = 1.0; w.on_second(); w.settings.setValue("busy_unzip", False); w.on_second(); assert not X.pause.is_set()
 
 
-@pytest.mark.skipif(not TOOL or os.name == "nt", reason="需要 7-Zip")
+@pytest.mark.skipif(not TOOL, reason="需要 7-Zip")
 def test_extraction_freezes_and_continues(tmp_path):
     src = tmp_path / "a.bin"; src.write_bytes(os.urandom(1 << 20) * 60)
     subprocess.run([TOOL, "a", "-mx=0", str(tmp_path / "a.7z"), str(src)], capture_output=True, check=True)
