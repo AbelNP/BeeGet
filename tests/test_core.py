@@ -225,13 +225,13 @@ def spread(tmp_path, clash, inside, there=(), keep=()):
     for root, files in ((stage, inside), (out, dict(there))):
         for name, text in files.items():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
-            (root / name).write_text(text)
+            (root / name).write_text(text, encoding="utf-8")
     error = None
     try:
         got = X._spread(str(stage), out, clash, out / ".backup", set(keep))
     except X.ExtractError as e:
         got, error = None, e.kind
-    files = {p.relative_to(out).as_posix(): p.read_text() for p in out.rglob("*") if p.is_file() and ".stage" not in p.parts}
+    files = {p.relative_to(out).as_posix(): p.read_text(encoding="utf-8") for p in out.rglob("*") if p.is_file() and ".stage" not in p.parts}
     return (got.relative_to(out).as_posix() if got else error), files
 
 

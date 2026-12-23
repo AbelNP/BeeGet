@@ -4447,6 +4447,8 @@ class MainWindow(QMainWindow):
         if not t.x_own or not t.x_dir or t.x != "ok" or not there(t.x_dir):
             return None
         out = Path(os.path.abspath(t.x_dir))
+        if out == out.parent:                   # 磁碟機的根目錄，絕對不能刪
+            return None
         inside = lambda p: out == p or out in p.parents
         keep = [Path(os.path.abspath(p)) for p in (t.folder, t.path.parent, self.engine.unzip["folder"], self.settings.value("folder", default_folder()), Path.home()) if p]
         others = [o for o in self.engine.tasks if o not in sel]

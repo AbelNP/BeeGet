@@ -2,6 +2,8 @@
 """完成時間、通知、全部重試、暫停一段時間、備註、電池、手機流量、磁碟格式。"""
 import time
 
+from pathlib import Path
+
 import pytest
 
 import engine as E
@@ -78,10 +80,10 @@ def test_notification_opens_result(window, monkeypatch, tmp_path):
     assert shown == [str(f)] and not opened
     window.engine.history["3"] = ["y", 1, 20, str(d)]
     window.show_result()
-    assert opened == [str(d)]
+    assert [Path(x) for x in opened] == [d]
     window.engine.history["4"] = ["z", 1, 30, str(tmp_path / "已刪除.zip")]
     window.show_result()
-    assert opened[-1] == str(tmp_path)
+    assert Path(opened[-1]) == tmp_path
     b.state = E.FAIL
     window.engine.changed.emit()
     window.show_result()
