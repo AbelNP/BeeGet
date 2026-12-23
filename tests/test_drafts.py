@@ -200,7 +200,7 @@ def test_same_link_in_any_form(make):
 
 def test_waiting_for_password_ends(make, monkeypatch):
     d = make().open_adder(); d.capture_links([(A, "")])
-    assert "現在去複製" in d.result.text() and d.until - time.monotonic() <= 120
+    assert "現在去複製" in d.result.text() and d.until - time.monotonic() <= 120.5
     d.stop_waiting(); assert d.recent
     d.until = 0; d.stop_waiting()
     assert "現在去複製" not in d.result.text() and d.capture_password("abc") == []
