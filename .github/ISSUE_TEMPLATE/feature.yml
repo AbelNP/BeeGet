@@ -1,0 +1,14 @@
+name: 功能建議 / Feature request
+description: 希望增加或改進的功能 / Suggest an improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: 你想解決什麼問題？ / What problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: 你希望怎麼做？ / What would you like it to do?

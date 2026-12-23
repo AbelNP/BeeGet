@@ -1,0 +1,13 @@
+# 固定版本，避免套件更新後無法使用。要更新時，請先跑過 tests 再修改
+PySide6-Essentials==6.12.1
+shiboken6==6.12.1
+transferit-py==0.1.0rc1
+httpx==0.29.0
+httpcore==1.0.9
+h11==0.16.0
+anyio==4.16.0
+certifi==2026.11.20
+idna==3.22
+typing_extensions==4.16.0
+pycryptodomex==3.24.2
+websockets==17.4

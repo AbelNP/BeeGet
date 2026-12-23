@@ -1,0 +1,4853 @@
+# -*- coding: utf-8 -*-
+"""BeeGet：transfer.it 下載工具的 Windows 視窗介面（Python + PySide6）。"""
+import csv
+import ctypes
+import html
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from collections import deque
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QItemSelectionModel, QLibraryInfo, QLockFile, QMimeData, QModelIndex, QObject, QPoint, QPointF, QRectF,
+                            QSettings, QSize, QStringListModel, QStandardPaths, QStorageInfo, Signal, Qt, QTime, QTimer, QTranslator, QUrl)
+from PySide6.QtGui import (QAction, QColor, QCursor, QDesktopServices, QFont, QGuiApplication, QIcon,
+                           QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QTextCursor)
+from PySide6.QtNetwork import QLocalServer, QLocalSocket, QNetworkInformation
+from PySide6.QtWidgets import (QInputDialog, QApplication, QTextBrowser, QCheckBox, QComboBox, QCompleter, QDateTimeEdit, QDoubleSpinBox, QDialog, QDialogButtonBox,
+                               QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel,
+                               QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,                                QPushButton, QRadioButton, QSpinBox, QSplitter, QStackedWidget,
+                               QStyledItemDelegate, QSystemTrayIcon, QTabWidget, QTableView, QTableWidget, QTableWidgetItem, QTimeEdit,
+                               QAbstractItemView, QToolBar, QToolTip, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+
+import extractor
+import client
+import lang
+import log
+import system
+import theme
+import updates
+from engine import blocked, trash, DONE, FAIL, GB, PAUSE, RUN, UNDO_FOR, full_row, WAIT, Engine, there, when_text
+from lang import tr
+from taskbar import NORMAL, PAUSED, Taskbar
+from theme import c as color, icon
+from vault import Vault, batch
+
+NAME = "BeeGet"
+VERSION = "1.0.0"
+LINK = re.compile(r"https?://(?:www\.)?transfer\.it/t/[A-Za-z0-9_-]{12}(?![A-Za-z0-9_-])")
+X_COLOR = {"parts": "gray", "wait": "gray", "run": "blue", "ok": "green", "skip": "amber", "hold": "amber", "fail": "red"}
+X_FAIL = "解壓縮失敗"
+STATE_COLOR = {X_FAIL: "red", RUN: "blue", DONE: "green", FAIL: "red", PAUSE: "amber", WAIT: "gray"}
+ROWS = "application/x-beeget-rows"      # 清單內拖曳排序用
+DOTS = "•" * 8
+
+DOWNLOAD_PW = re.compile(r"(?:下載密碼|下载密码|提取碼|提取码|download\s*(?:password|pw))\s*(?:是|為|为)?\s*[:：=]?\s*(\S[^\n]*)", re.I)
+UNZIP_PW = re.compile(r"(?:解壓縮?密碼|解压缩?密码|(?:unzip|archive|rar|zip)\s*(?:password|pw))\s*(?:是|為|为)?\s*[:：=]?\s*(\S[^\n]*)", re.I)
+PASSWORD = re.compile(r"(?:密碼|密码|提取碼|提取码|password|passcode|pwd|pw)\s*(?:是|為|为)?\s*[:：=]?\s*(\S[^\n]*)", re.I)
+LABELED = re.compile(r"(?:密碼|密码|password|passcode|pwd|pw)\s*(?:是|為|为)?\s*[:：=]\s*(\S[^\n]*)", re.I)     # 要有冒號，避免誤切密碼本身
+CJK = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+CLIP_IGNORE = ("ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore")
+OLD_NAMES = ("StashGet", "TransferQueue")
+OLD_DEFAULTS = {"jobs": 4, "retry": 8}     # 舊版的預設值，搬移設定時改用新的預設
+DAY = 86400
+CLIP_WAIT = 120                 # 複製連結後，幾秒內複製的文字會填入密碼
+METERED_ASK = 100 * 1024**2      # 使用手機流量時，這批檔案超過多大才詢問
+FAT = {"FAT", "FAT16", "FAT32", "VFAT", "MSDOS"}
+CLEAR_AFTER = 10                # 完成後幾秒從清單移除，讓使用者看得到結果
+ACTIONS = {"shutdown": "關機", "sleep": "睡眠", "hibernate": "休眠"}
+AWAY = 300                      # 多久沒有動鍵盤和滑鼠，算是離開電腦
+AUTO_WAIT = 5                   # 不用確認時，幾秒後自動開始
+CHECK_EVERY = 6 * 3600          # 定時任務隔多久檢查一次連結
+
+
+def clean_link(m):
+    """http、https 和 www 都是同一個連結，統一寫法才不會重複。"""
+    return "https://transfer.it/t/" + m[0][-12:]
+
+
+def whole_password(text):
+    """標籤後面那一行裡的密碼。密碼可以有空格；後面接著說明文字時只取第一段。"""
+    text = re.split(r"\s{2,}|\t|\s+[|｜(]|\s*[，。；（]|\s+(?=(?:下載|下载|解壓縮?|解压缩?)?(?:密碼|密码)|提取[碼码])", text.strip(), maxsplit=1)[0]
+    first, *rest = text.split() or [""]
+    plain = rest and len(rest) < 4 and not any(CJK.search(x) or "://" in x for x in rest) and not PASSWORD.search(" ".join(rest))
+    return text if plain else first
+
+
+def without_download_password(text):
+    """去掉「下載密碼：…」，免得被當成解壓縮密碼。同一行後面的其他內容要留著。"""
+    before = None
+    while before != text:
+        before, text = text, DOWNLOAD_PW.sub(lambda m: m[1][len(whole_password(m[1])):], text)
+    return text
+
+
+def parse_links(text, notes=False):
+    """從任意文字找出 [(連結, 解壓縮密碼)]；密碼寫在連結後面時一起抓出來。
+
+    明確寫著「下載密碼」的略過不存；同時有兩種密碼時，以寫明解壓縮的為準。
+    notes：# 開頭的是說明，不找密碼（匯入文字檔時使用）
+    """
+    if notes:  # 必須在偵測連結前排除註解，否則註解中的網址會變成任務
+        text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    found, hits = {}, list(LINK.finditer(text))
+    for i, m in enumerate(hits):
+        rest = text[m.end():hits[i + 1].start() if i + 1 < len(hits) else len(text)]
+        rest = without_download_password(rest)
+        pw = UNZIP_PW.search(rest) or PASSWORD.search(rest)
+        bar = re.match(r"[^\S\n]*\|[^\S\n]*([^|\n]+)", rest)
+        value = whole_password(pw[1]) if pw else bar[1].strip() if bar and "到期" not in bar[1] else ""
+        link = clean_link(m)
+        if value or link not in found:
+            found[link] = value
+    return list(found.items())
+
+
+link_keys = {}                  # {連結: 下載密碼} 從文字找到的；只放在記憶體，用過就刪除，不寫入任何檔案
+
+
+def take_links(text, notes=False):
+    """parse_links，另外記下文字裡寫明的下載密碼，讀取連結時直接使用。"""
+    found = parse_links(text, notes)
+    if notes:
+        text = "\n".join(x for x in text.splitlines() if not x.lstrip().startswith("#"))
+    hits = list(LINK.finditer(text))
+    for i, m in enumerate(hits):
+        if pw := DOWNLOAD_PW.search(text[m.end():hits[i + 1].start() if i + 1 < len(hits) else len(text)]):
+            link_keys[clean_link(m)] = whole_password(pw[1])
+    return found
+
+
+def message_passwords(text):
+    """寄件人留言裡可能的解壓縮密碼，最多 5 個。只用來嘗試，不會存起來。"""
+    text = without_download_password(text or "")
+    return list(dict.fromkeys(whole_password(m[1]) for rx in (UNZIP_PW, PASSWORD) for m in rx.finditer(text)))[:5]
+
+
+def default_folder():
+    """預設儲存位置；沒有 D 槽的電腦改用使用者的下載資料夾。"""
+    return r"D:\Downloads" if os.path.isdir("D:\\") else str(Path.home() / "Downloads")
+
+
+def copied_password(text):
+    """從單獨複製的文字取出解壓縮密碼，去掉「密碼：」等標籤。不像密碼，或寫明是下載密碼時回傳空字串。"""
+    t = text.strip()
+    if DOWNLOAD_PW.match(t):
+        return ""
+    m = UNZIP_PW.fullmatch(t) or LABELED.fullmatch(t)
+    return whole_password(m[1]) if m else t if looks_like_password(t) and not looks_like_talk(t) else ""
+
+
+def looks_like_talk(t):
+    """看起來是一般文字，不是密碼：電子郵件、句子，或很長的中文。"""
+    return bool(re.fullmatch(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", t) or re.search("[，。！？；]", t) or len(t.split()) > 3 or len(CJK.findall(t)) > 6)
+
+
+def looks_like_password(text):
+    t = text.strip()
+    return 0 < len(t) <= 64 and "\n" not in t and "://" not in t
+
+
+def in_window(now, start, end):
+    """now 是否在每日時段內；可跨午夜，例如 23:00 到 07:00。"""
+    if start == end:
+        return True
+    return start <= now < end if start < end else now >= start or now < end
+
+
+def human(n):
+    for unit, size in (("TB", 1024**4), ("GB", GB), ("MB", 1024**2)):
+        if n >= size:
+            return f"{n / size:.2f} {unit}" if unit != "MB" else f"{n / size:.0f} MB"
+    return f"{n / 1024:.0f} KB"
+
+
+def clock(sec):
+    if sec is None:
+        return ""
+    sec = int(sec)
+    return f"{sec // 3600:02d}:{sec // 60 % 60:02d}:{sec % 60:02d}"
+
+
+def free_space(folder):
+    p = Path(folder)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        return shutil.disk_usage(p).free
+    except OSError:
+        return None
+
+
+def urgency(t):
+    """快到期的程度：1 是一天內，3 是三天內，0 是還早、已過期或不知道。"""
+    left = t.expiry - time.time() if t.expiry else 0
+    return 0 if left <= 0 or left >= 3 * DAY else 1 if left < DAY else 3
+
+
+def reveal(path):
+    """在檔案總管選取這個檔案；做不到就只開啟資料夾。資料夾不存在時回傳 False。"""
+    path = Path(path)
+    if os.name == "nt" and path.is_file() and len(str(path)) < 250:
+        exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
+        subprocess.Popen(f'"{exe}" /select,"{path}"')
+        return True
+    folder = path if path.is_dir() else path.parent
+    return folder.is_dir() and QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+
+def expiry_text(t):
+    ts = t.expiry
+    if not ts:
+        return tr("未知（{0:%m-%d} 上傳）", datetime.fromtimestamp(t.uploaded)) if t.uploaded and not t.lock else tr("未知")
+    days = (ts - time.time()) / 86400
+    left = tr("已過期") if days < 0 else tr("不到 1 天") if days < 1 else tr("剩 {0} 天", int(days))
+    return tr("{0:%Y-%m-%d}（{1}）", datetime.fromtimestamp(ts), left)
+
+
+def is_over(t):
+    """下載和解壓縮都結束、不用再處理。解壓縮失敗的還需要處理，不算。"""
+    return t.state == DONE and t.x not in ("wait", "run", "hold", "parts", "fail")
+
+
+def read_text(path):
+    """讀取使用者的文字檔，支援記事本常見的編碼。"""
+    raw = Path(path).read_bytes()
+    if len(raw) > 5 * 1024**2:
+        raise ValueError(tr("檔案太大"))
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = raw.decode("utf-16", "replace")
+    else:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("cp950", "replace")
+    return "\n".join(x for x in text.splitlines() if not x.lstrip().startswith("#"))
+
+
+def csv_cell(x):
+    """檔名可能以 = 或 + 開頭，Excel 會當成公式執行；前面加上單引號就只是文字。"""
+    return "'" + x if isinstance(x, str) and x[:1] in "=+-@\t\r" and x else x
+
+
+def with_memo(name, memo):
+    """用途放在檔名前面，檔名太長時才不會被切掉。"""
+    return tr("【{0}】{1}", memo, name) if memo else name
+
+
+def file_system(folder):
+    """資料夾所在磁碟的格式，例如 NTFS、FAT32；資料夾還不存在時看上一層。"""
+    p = Path(folder)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return bytes(QStorageInfo(str(p)).fileSystemType()).decode("ascii", "replace").upper()
+
+
+def matches(t, state):
+    """左側分類：任務 t 是否屬於 state。「未完成」（None）不含已完成的，那些只放在「已完成」。"""
+    if state is None or state == DONE:
+        return is_over(t) is (state == DONE)
+    return t.x == "fail" if state == X_FAIL else t.state == state
+
+
+def color_of(t):
+    """顏色名稱。"""
+    return X_COLOR[t.x] if t.state == DONE and t.x else "amber" if t.lock or t.note in ("等待空間", "等待額度") else STATE_COLOR[t.state]
+
+
+STATE_ICON = {RUN: "play", DONE: "check", FAIL: "fail", PAUSE: "pause", WAIT: "clock"}
+
+
+def app_title():
+    return tr("{0} － transfer.it 下載工具", NAME)
+
+
+def group_title(t):
+    """連結的標題；另存到新資料夾時保留後面的編號。"""
+    if t.title:
+        again = None if t.bare else re.search(r" \(\d+\)$", t.parts[0])
+        return t.title + (again[0] if again else "")
+    return t.parts[0].replace(f"_{t.xh}", "") or t.parts[0]        # 早期的清單沒有存標題
+
+
+class Group:
+    """同一個連結的檔案，在清單上收成一組。欄位和 Task 相同，才能共用顯示方式。"""
+    x = lock = ""
+    x_pct = 0
+
+    def __init__(self, link):
+        self.link, self.tasks = link, []       # 目前這個分類看得到的檔案
+        self.whole = []                         # 整組所有檔案，用來算名稱、進度和狀態
+
+    def total(self, key):
+        return sum(getattr(t, key) for t in self.whole)
+
+    name = property(lambda self: tr("{0}（{1} 個檔案）", group_title(self.whole[0]), len(self.whole)))
+    size = property(lambda self: self.total("size"))
+    done = property(lambda self: self.total("done"))
+    speed = property(lambda self: self.total("speed"))
+    memo = property(lambda self: self.whole[0].memo if len({t.memo for t in self.whole}) == 1 else "")     # 整組相同才顯示在標題
+    message = property(lambda self: self.whole[0].message)
+    folder = property(lambda self: self.whole[0].folder)
+    uploaded = property(lambda self: self.whole[0].uploaded)
+    expiry = property(lambda self: min((t.expiry for t in self.whole if t.expiry), default=None))
+
+    @property
+    def eta(self):
+        return (self.size - self.done) / self.speed if self.speed > 0 else None
+
+    @property
+    def state(self):
+        """最需要注意的狀態代表整組。"""
+        have = {t.state for t in self.whole}
+        return next(s for s in (RUN, FAIL, WAIT, PAUSE, DONE) if s in have)
+
+    @property
+    def status(self):
+        n = sum(t.state == DONE for t in self.whole)
+        bad = sum(t.state == FAIL or t.x == "fail" for t in self.whole)
+        return tr("{0} 個失敗", bad) if bad else tr("完成 {0}/{1}", n, len(self.whole)) if n < len(self.whole) else tr("已完成")
+
+    @property
+    def color(self):
+        return "red" if any(t.state == FAIL or t.x == "fail" for t in self.whole) else STATE_COLOR[self.state]
+
+
+def units(tasks, grouped):
+    """依目前順序分成可以一起搬動的單位：同連結的檔案，或單一檔案。"""
+    if not grouped:
+        return [[t] for t in tasks]
+    by = {}
+    for t in tasks:
+        by.setdefault(t.link, []).append(t)
+    return list(by.values())
+
+
+class TaskModel(QAbstractTableModel):
+    """清單。同一個連結有兩個以上檔案時，前面多一列代表整組；篩選時不分組。"""
+    HEAD = ["檔案名稱", "大小", "進度", "速度", "剩餘時間", "到期日", "狀態"]
+    MOVABLE = True
+
+    def __init__(self, engine):
+        super().__init__(engine)
+        self.engine, self.rows = engine, []
+        self.state, self.grouped, self.closed = None, True, set()
+        self.words = []                 # 搜尋的字，全部符合才顯示
+        self.groups = {}
+        self.retheme()
+        engine.changed.connect(self.refresh)
+
+    def retheme(self):
+        self.icons = {s: icon(k, STATE_COLOR[s]) for s, k in STATE_ICON.items()}
+        self.x_icons = {x: icon(k, X_COLOR[x]) for x, k in (
+            ("parts", "clock"), ("wait", "clock"), ("run", "zip"), ("ok", "check"), ("skip", "zip"), ("hold", "clock"), ("fail", "zipfail"))}
+        self.key = icon("lock", "amber")
+        self.arrows = {True: icon("closed", "soft"), False: icon("open", "soft")}
+        self.inner = {}                 # 往右縮排的圖示
+
+    def set_state(self, state):
+        self.state = state
+        self.refresh()
+
+    def toggle(self, group, closed=None):
+        closed = group.link not in self.closed if closed is None else closed
+        (self.closed.add if closed else self.closed.discard)(group.link)
+        self.refresh()
+
+    def search(self, text):
+        self.words = text.lower().split()
+        self.refresh()
+
+    def shows(self, t):
+        """目前的分類和搜尋看不看得到 t。在「未完成」搜尋時，已完成的也一起找。"""
+        if not self.words:
+            return matches(t, self.state)
+        hay = " ".join((t.name, t.memo, t.message, t.link, t.title)).lower()
+        return all(w in hay for w in self.words) and (self.state is None or matches(t, self.state))
+
+    @property
+    def flat(self):
+        """篩選或搜尋時不分組。"""
+        return self.state is not None or bool(self.words) or not self.grouped
+
+    def layout(self):
+        if self.flat:
+            return [t for t in self.engine.tasks if self.shows(t)]
+        out, old, self.groups = [], self.groups, {}
+        for unit in units(self.engine.tasks, True):
+            left = [t for t in unit if matches(t, None)]
+            if not left:
+                continue
+            if len(unit) > 1:
+                g = self.groups[unit[0].link] = old.get(unit[0].link) or Group(unit[0].link)
+                g.tasks, g.whole = left, unit
+                out.append(g)
+                if g.link in self.closed:
+                    continue
+            out += left
+        return out
+
+    def refresh(self):
+        rows = self.layout()
+        if self.rows != rows:
+            self.layoutAboutToBeChanged.emit()
+            old = self.persistentIndexList()
+            olds = [self.rows[i.row()] for i in old]
+            self.rows = rows
+            pos = {t: r for r, t in enumerate(rows)}
+            self.changePersistentIndexList(
+                old, [self.index(pos[t], i.column()) if t in pos else QModelIndex() for i, t in zip(old, olds)])
+            self.layoutChanged.emit()
+        elif self.rows:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self.rows) - 1, len(self.HEAD) - 1))
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self.HEAD)
+
+    def flags(self, ix):
+        if not ix.isValid():
+            return Qt.ItemIsDropEnabled             # 只能放在兩列之間
+        return Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled
+
+    def supportedDropActions(self):
+        return Qt.MoveAction
+
+    def mimeTypes(self):
+        return [ROWS]
+
+    def mimeData(self, indexes):
+        m = QMimeData()
+        m.setData(ROWS, b"1")                       # 內容看目前選取的列
+        return m
+
+    def headerData(self, s, orient, role=Qt.DisplayRole):
+        if orient == Qt.Horizontal and role == Qt.DisplayRole:
+            return tr(self.HEAD[s])
+        if orient == Qt.Horizontal and role == Qt.TextAlignmentRole:
+            return int(Qt.AlignVCenter | (Qt.AlignRight if s in (1, 3, 4) else Qt.AlignLeft))
+
+    def mark(self, t):
+        """名稱前面的圖示；組內的檔案往右縮排。"""
+        if isinstance(t, Group):
+            return self.arrows[t.link in self.closed]
+        base = self.key if t.lock else self.x_icons[t.x] if t.state == DONE and t.x else self.icons[t.state]
+        if self.flat or t.link not in self.groups:
+            return base
+        key = base.cacheKey()
+        if key not in self.inner:
+            ratio = QGuiApplication.primaryScreen().devicePixelRatio() if QGuiApplication.primaryScreen() else 1
+            pm = QPixmap(round(38 * ratio), round(18 * ratio))
+            pm.setDevicePixelRatio(ratio)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawPixmap(QRectF(20, 0, 18, 18), base.pixmap(QSize(96, 96), 1.0), QRectF(0, 0, 96, 96))
+            p.end()
+            self.inner[key] = pm
+        return self.inner[key]
+
+    def data(self, ix, role=Qt.DisplayRole):
+        t, c = self.rows[ix.row()], ix.column()
+        group = isinstance(t, Group)
+        if role == Qt.DisplayRole:
+            top = None if group or self.flat else self.groups.get(t.link)
+            return [with_memo(t.name, "" if top and top.memo else t.memo), "" if t.lock else human(t.size), "", f"{human(t.speed)}/s" if t.speed else "",
+                    clock(t.eta), expiry_text(t), t.status][c]
+        if role == Qt.UserRole:
+            return t
+        if role == Qt.DecorationRole and c == 0:
+            return self.mark(t)
+        if role == Qt.TextAlignmentRole and c in (1, 3, 4):
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role == Qt.BackgroundRole and group:
+            return QColor(color("group"))
+        if role == Qt.FontRole and group and c == 0:
+            f = QApplication.font(); f.setBold(True)
+            return f
+        if role == Qt.ForegroundRole:
+            if c == 6:
+                return QColor(color(t.color if group else color_of(t)))
+            if c == 5 and t.state != DONE and t.expiry and t.expiry - time.time() < 3 * 86400:
+                return QColor(color("red"))
+            if c in (1, 4, 5):                  # 次要資訊淡一點，檔名和進度才明顯
+                return QColor(color("gray"))
+        if role == Qt.ToolTipRole:
+            if group:
+                return tr("{0}\n{1}\n按兩下可以收合或展開", t.name, t.link) + self.said_by(t)
+            if t.lock:
+                return tr("按「輸入密碼」，輸入後就會讀取檔案")
+            if c == 6 and t.why:
+                return t.why
+            return tr("按兩下可修改到期日") if c == 5 else tr("{0}\n{1}\n儲存到：{2}", t.name, t.link, t.path.parent) + self.said_by(t)
+
+    @staticmethod
+    def said_by(t):
+        return "\n" + tr("寄件人留言：{0}", " ".join(t.message.split())[:300]) if t.message else ""
+
+
+class TaskView(QTableView):
+    """可以拖曳排序的清單，也接受從瀏覽器拖進來的連結。"""
+    dropped = Signal(int)            # 放在第幾列之前
+    linked = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.setDragEnabled(True); self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDrop)
+        self.setDragDropOverwriteMode(False); self.setDropIndicatorShown(True)
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        if not self.model().rowCount():
+            p = QPainter(self.viewport())
+            p.setPen(QColor(color("gray")))
+            p.drawText(self.viewport().rect(), Qt.AlignCenter, tr("找不到符合的任務") if self.model().words else tr("沒有未完成的任務。下載好的檔案在左側的「已完成」")
+                       if self.model().state is None else tr("這個分類沒有任務"))
+
+    def group_at(self, ix):
+        t = ix.data(Qt.UserRole) if ix.isValid() else None
+        return t if isinstance(t, Group) else None
+
+    def mousePressEvent(self, e):
+        ix = self.indexAt(e.position().toPoint())
+        g = self.group_at(ix)
+        if g and e.button() == Qt.LeftButton and ix.column() == 0 and e.position().x() - self.visualRect(ix).x() < 32:
+            self.model().toggle(g)      # 點箭頭只收合，不改變選取
+            return
+        super().mousePressEvent(e)
+
+    def keyPressEvent(self, e):
+        g = self.group_at(self.currentIndex())
+        if g and e.key() in (Qt.Key_Left, Qt.Key_Right):
+            self.model().toggle(g, e.key() == Qt.Key_Left)
+            return
+        super().keyPressEvent(e)
+
+    def dragEnterEvent(self, e):
+        if LINK.search(e.mimeData().text()):
+            return e.acceptProposedAction()
+        super().dragEnterEvent(e)
+
+    def dragMoveEvent(self, e):
+        if LINK.search(e.mimeData().text()):
+            return e.acceptProposedAction()
+        super().dragMoveEvent(e)
+
+    def dropEvent(self, e):
+        if e.source() is not self:
+            if not LINK.search(e.mimeData().text()):
+                return e.ignore()
+            e.acceptProposedAction()
+            return self.linked.emit(e.mimeData().text())
+        y = e.position().toPoint().y()
+        ix = self.indexAt(e.position().toPoint())
+        row = self.model().rowCount() if not ix.isValid() else ix.row() + (y > self.visualRect(ix).center().y())
+        e.setDropAction(Qt.IgnoreAction)        # 由主視窗調整佇列，不讓檢視元件自己刪列
+        e.accept()
+        self.dropped.emit(row)
+
+
+class CellDelegate(QStyledItemDelegate):
+    """選取的列也保留到期紅字與狀態顏色。"""
+
+    def initStyleOption(self, opt, ix):
+        super().initStyleOption(opt, ix)
+        opt.palette.setColor(QPalette.HighlightedText, ix.data(Qt.ForegroundRole) or QColor(color("text")))
+
+
+class ProgressDelegate(CellDelegate):
+    def paint(self, p, opt, ix):
+        super().paint(p, opt, ix)
+        t = ix.data(Qt.UserRole)
+        if t.lock:
+            return
+        pct = t.x_pct if t.x == "run" else t.done * 100 // t.size if t.size else 100 * (t.state == DONE)
+        frac = pct / 100
+        r = QRectF(opt.rect).adjusted(8, 0, -8, 0)
+        bar = QRectF(r.left(), r.center().y() - 4, max(10, r.width() - 46), 8)
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(color("track")))
+        p.drawRoundedRect(bar, 4, 4)
+        if frac > 0:
+            p.setBrush(QColor(color("blue" if t.x == "run" else t.color if isinstance(t, Group) else "red" if t.x == "fail" else STATE_COLOR[t.state])))
+            p.drawRoundedRect(QRectF(bar.left(), bar.top(), max(8, bar.width() * frac), 8), 4, 4)
+        p.setPen(QColor(color("text")))
+        p.drawText(QRectF(bar.right(), r.top(), 46, r.height()), Qt.AlignRight | Qt.AlignVCenter, "" if t.x == "run" and not t.x_pct else f"{pct}%")
+        p.restore()
+
+
+def remedy(t):
+    """失敗時可以直接做的事：password（輸入密碼）、retry（重試）或空字串。"""
+    if isinstance(t, Group):
+        return ""
+    if t.lock:
+        return "password"
+    if t.state == FAIL:
+        return "" if t.hopeless else "retry"
+    return "" if t.state != DONE or t.x != "fail" else "password" if t.x_note == "解壓密碼錯誤" else "retry"
+
+
+class StatusDelegate(CellDelegate):
+    """狀態畫成淡色標籤，失敗時右邊有按鈕。底色由文字顏色調淡，深色和淺色都適用。"""
+    clicked = Signal(object, str)
+
+    @staticmethod
+    def button(opt, ix):
+        """(文字, 位置)；不需要按鈕時文字是空的。"""
+        what = remedy(ix.data(Qt.UserRole))
+        text = {"password": tr("輸入密碼"), "retry": tr("重試")}.get(what, "")
+        w = opt.fontMetrics.horizontalAdvance(text) + 18 if text else 0
+        return what, text, QRectF(opt.rect.right() - w - 5, opt.rect.center().y() - 11, w, 23)
+
+    def editorEvent(self, e, model, opt, ix):
+        if e.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick) and e.button() == Qt.LeftButton:
+            what, _, box = self.button(opt, ix)
+            if what and box.contains(e.position()):
+                if e.type() == QEvent.MouseButtonRelease:
+                    self.clicked.emit(ix.data(Qt.UserRole), what)
+                return True
+        return super().editorEvent(e, model, opt, ix)
+
+    def initStyleOption(self, opt, ix):
+        super().initStyleOption(opt, ix)
+        opt.text = ""                           # 文字畫在標籤裡
+
+    def paint(self, p, opt, ix):
+        super().paint(p, opt, ix)
+        tone = ix.data(Qt.ForegroundRole)
+        _, action, button = self.button(opt, ix)
+        m, room = opt.fontMetrics, opt.rect.width() - 28 - (button.width() + 4 if action else 0)
+        text = m.elidedText(ix.data(), Qt.ElideRight, max(10, room))
+        box = QRectF(opt.rect.left() + 6, opt.rect.center().y() - 11, min(m.horizontalAdvance(text), room) + 18, 23)
+        back = QColor(tone); back.setAlpha(30)
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen); p.setBrush(back); p.drawRoundedRect(box, 6, 6)
+        p.setPen(tone); p.drawText(box, Qt.AlignCenter, text)
+        if action:
+            p.setPen(QColor(color("edge"))); p.setBrush(QColor(color("card"))); p.drawRoundedRect(button, 6, 6)
+            p.setPen(QColor(color("blue"))); p.drawText(button, Qt.AlignCenter, action)
+        p.restore()
+
+
+class SpeedGraph(QWidget):
+    """工具列右側的即時速度圖。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(190, 46)
+        self.points = deque([0.0] * 60, 60)
+
+    def push(self, v):
+        self.points.append(v)
+        if self.isVisible():
+            self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+        p.setPen(QColor(color("line"))); p.setBrush(QColor(color("back"))); p.drawRoundedRect(r, 6, 6)
+        top = max(max(self.points) * 1.25, 1)
+        left = r.left() + 80                    # 左邊留給文字，不和曲線重疊
+        step = (r.right() - 1 - left) / 59
+        pts = [QPointF(left + i * step, r.bottom() - 1 - v / top * (r.height() - 4)) for i, v in enumerate(self.points)]
+        area = QPainterPath(QPointF(pts[0].x(), r.bottom() - 1))
+        for q in pts:
+            area.lineTo(q)
+        area.lineTo(pts[-1].x(), r.bottom() - 1)
+        p.setPen(Qt.NoPen); tint = QColor(color("blue")); tint.setAlpha(45); p.setBrush(tint); p.drawPath(area)
+        p.setPen(QPen(QColor(color("blue")), 1.5)); p.drawPolyline(QPolygonF(pts))
+        p.setPen(QColor(color("text")))
+        p.drawText(QRectF(r.left() + 10, r.top(), 68, r.height()), Qt.AlignLeft | Qt.AlignVCenter, f"{human(self.points[-1])}/s")
+
+
+def row_of(*widgets, stretch=None):
+    """一列元件。包成 QWidget，因為直接把 layout 交給 QFormLayout 會在結束時重複釋放記憶體。"""
+    w = QWidget()
+    lay = QHBoxLayout(w)
+    lay.setContentsMargins(0, 0, 0, 0)
+    for x in widgets:
+        lay.addWidget(x, 1 if x is stretch else 0)
+    if stretch is None:
+        lay.addStretch()
+    return w
+
+
+class MaskDelegate(QStyledItemDelegate):
+    """密碼欄：平常顯示圓點，不透露長度；編輯時才看得到。"""
+    shown = False
+
+    def displayText(self, value, locale):
+        return value if self.shown or not value else DOTS
+
+
+def next_at(at):
+    """下一次到這個時間的時間點；今天已經過了就是明天。"""
+    when = QDateTime.currentDateTime(); when.setTime(at)
+    return (when if when > QDateTime.currentDateTime() else when.addDays(1)).toSecsSinceEpoch()
+
+
+def recent_folders(settings):
+    """最近用過的儲存資料夾，最近的在前面。"""
+    try:
+        saved = json.loads(settings.value("folders", "[]"))
+    except (ValueError, TypeError):
+        saved = []
+    return [x for x in saved if isinstance(x, str)] if isinstance(saved, list) else []
+
+
+def keep_folder(settings, folder):
+    """記住用過的資料夾，最多 6 個（目前這個加上 5 個以前的）。"""
+    same = os.path.normcase(folder)
+    settings.setValue("folders", json.dumps([folder, *(x for x in recent_folders(settings) if os.path.normcase(x) != same)][:6]))
+
+
+def ask_purpose(parent, label, now, used):
+    """輸入用途，可以選以前用過的。取消時回傳 None。"""
+    d = QInputDialog(parent)
+    d.setWindowTitle(tr("用途")); d.setLabelText(label)
+    d.setComboBoxItems(list(dict.fromkeys([now, *used]))); d.setComboBoxEditable(True); d.setTextValue(now)
+    d.setOkButtonText(tr("確定")); d.setCancelButtonText(tr("取消"))
+    d.resize(420, d.height())
+    text = clean_purpose(d.textValue()) if d.exec() == QDialog.Accepted else None
+    d.deleteLater()
+    return text
+
+
+def clean_purpose(text):
+    return " ".join(text.split())[:100]
+
+
+def recall(edit, items, tip):
+    """在輸入框右邊加上箭頭，按下去可以選以前用過的內容。"""
+    a = edit.addAction(icon("open", "gray"), QLineEdit.TrailingPosition)
+    a.setToolTip(tip)
+
+    def show():
+        m = QMenu(edit)
+        for x in items():
+            m.addAction(x.replace("&", "&&")).triggered.connect(lambda _=False, x=x: edit.setText(x))
+        if m.isEmpty():
+            m.addAction(tr("（還沒有紀錄）")).setEnabled(False)
+        m.setAttribute(Qt.WA_DeleteOnClose)
+        m.popup(edit.mapToGlobal(QPoint(0, edit.height())))
+    a.triggered.connect(lambda: show())
+    return a
+
+
+def ask_secret(parent, title, label):
+    """輸入密碼，預設遮住，可按眼睛圖示顯示。取消時回傳空字串。"""
+    d = QInputDialog(parent)
+    d.setWindowTitle(title); d.setLabelText(label); d.setTextEchoMode(QLineEdit.Password)
+    d.setOkButtonText(tr("確定")); d.setCancelButtonText(tr("取消"))
+    edit = d.findChild(QLineEdit)
+    eye = edit.addAction(icon("eye"), QLineEdit.TrailingPosition)
+    eye.setToolTip(tr("顯示或隱藏密碼")); eye.setCheckable(True)
+    eye.toggled.connect(lambda on: edit.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
+    ok = d.exec() == QDialog.Accepted
+    text = d.textValue() if ok else ""
+    d.deleteLater()
+    return text
+
+
+class SevenZip(QObject):
+    """在背景安裝 7-Zip。獨立於視窗，安裝到一半關掉視窗也沒關係。"""
+    done = Signal(bool)
+    busy = False
+
+    def start(self, parent):
+        """先說明再安裝；使用者同意才會開始。"""
+        box = QMessageBox(QMessageBox.Question, tr("安裝 7-Zip"), tr("要現在安裝 7-Zip 嗎？"), parent=parent)
+        box.setInformativeText(tr("會用 Windows 內建的 winget 從官方來源下載並安裝，並同意 7-Zip 的授權條款。\nWindows 可能會跳出權限確認，請按「是」。"))
+        go = box.addButton(tr("安裝"), QMessageBox.AcceptRole); cancel = box.addButton(tr("取消"), QMessageBox.RejectRole)
+        box.setDefaultButton(go); box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is go and not self.busy:
+            self.busy = True
+
+            def work():
+                code = system.install_7zip()
+                log.event(f"install 7-zip: {code}")
+                self.busy = False
+                self.done.emit(any(extractor.resolve_tool(p)[1] == extractor.SEVEN for p in extractor.find_tools()))
+            threading.Thread(target=work, daemon=True).start()
+
+
+seven = SevenZip()
+
+
+class SevenButton(QPushButton):
+    """「一鍵安裝 7-Zip」。電腦沒有 winget 時不顯示。"""
+
+    def __init__(self, refresh):
+        super().__init__()
+        self.setAutoDefault(False)
+        self.refresh, self.mine, self.needed = refresh, False, False
+        self.clicked.connect(self.go)
+        seven.done.connect(self.finished)
+
+    def need(self, needed):
+        self.needed = needed
+        self.setText(tr("正在安裝 7-Zip…") if seven.busy else tr("一鍵安裝 7-Zip"))
+        self.setEnabled(not seven.busy)
+        self.setVisible(needed and bool(system.winget()))
+
+    def go(self):
+        self.mine = True
+        seven.start(self.window())
+        self.need(self.needed)
+
+    def finished(self, ok):
+        self.need(self.needed)
+        self.refresh()
+        if self.mine and not ok:
+            QMessageBox.warning(self.window(), tr("安裝 7-Zip"), tr("沒有安裝成功，可能是取消了權限確認，或公司電腦不允許安裝。\n可以按 7-Zip 的連結到官方網站下載。"))
+        self.mine = False
+
+
+class Toast(QWidget):
+    """螢幕正中間的小提示：倒數後自動開始下載，不搶走目前視窗的焦點。滑鼠移上去時暫停倒數，也可以拖到旁邊。"""
+    go = Signal(); edit = Signal(); cancel = Signal(); ask = Signal()
+
+    def __init__(self):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
+        self.setObjectName("toast"); self.setAttribute(Qt.WA_StyledBackground); self.setAttribute(Qt.WA_ShowWithoutActivating)
+        box = QVBoxLayout(self); box.setContentsMargins(18, 14, 18, 14); box.setSpacing(8)
+        self.title = QLabel(objectName="section", wordWrap=True); self.hint = QLabel(objectName="hint", wordWrap=True)
+        box.addWidget(self.title); box.addWidget(self.hint)
+        self.b_go, self.b_edit, self.b_cancel = QPushButton(tr("立即開始")), QPushButton(tr("修改…")), QPushButton(tr("取消"))
+        row = QHBoxLayout(); row.addStretch()
+        for b, signal in ((self.b_go, self.go), (self.b_edit, self.edit), (self.b_cancel, self.cancel)):
+            b.clicked.connect(lambda _=False, signal=signal: signal.emit())
+            row.addWidget(b)
+        box.addLayout(row)
+        self.b_ask = QPushButton(tr("以後都先讓我確認"), objectName="link", toolTip=tr("關閉「直接下載」，並打開新增視窗。之後可以在「選項」再開啟"))
+        self.b_ask.clicked.connect(lambda: self.ask.emit())
+        row.insertWidget(0, self.b_ask)
+        self.timer = QTimer(self, interval=1000, timeout=self.tick)
+        self.setFixedWidth(460)
+
+    def begin(self, text, hint):
+        """開始或重新倒數。"""
+        self.text, self.left = text, AUTO_WAIT
+        self.hint.setText(hint)
+        self.show_left()
+        self.buttons(True)
+        self.appear()
+
+    def buttons(self, on):
+        for b in (self.b_go, self.b_edit, self.b_cancel, self.b_ask):
+            b.setVisible(on)
+
+    def sample(self):
+        """剛開啟這個功能時，讓使用者知道提示會出現在哪裡。"""
+        self.text, self.left = "", AUTO_WAIT
+        self.title.setText(tr("已開啟「直接下載」"))
+        self.hint.setText(tr("之後複製 transfer.it 連結，會在這裡倒數 {0} 秒再自動加入。", AUTO_WAIT))
+        self.buttons(False)
+        self.appear()
+
+    def appear(self):
+        """顯示在滑鼠所在的螢幕正中間。已經顯示時不移動，可能被拖到別的位置了。"""
+        self.adjustSize()
+        self.mouse = QCursor.pos()              # 滑鼠本來就停在中間時不算「移上去」，否則會一直不倒數
+        screen = QGuiApplication.screenAt(self.mouse) or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry()
+        if not self.isVisible():
+            self.move(area.center() - self.rect().center())
+        self.show(); self.raise_(); self.timer.start()
+        log.event(f"countdown shown at {self.x()},{self.y()} size {self.width()}x{self.height()} on {area.width()}x{area.height()}")
+
+    def show_left(self):
+        self.title.setText(tr("{0}，{1} 秒後自動加入", self.text, self.left))
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self.windowHandle():
+            self.windowHandle().startSystemMove()       # 擋住要複製的密碼時，可以拖開
+
+    def tick(self):
+        if self.underMouse() and QCursor.pos() != self.mouse:
+            return
+        self.left -= 1
+        if self.text:
+            self.show_left()
+        if self.left <= 0:
+            self.stop()
+            if self.text:                       # 空的是示範，沒有東西要加入
+                self.go.emit()
+
+    def stop(self):
+        self.timer.stop(); self.hide()
+
+
+def same_draft(a, b):
+    """兩批的設定（AddDialog.details）是否相同；沒有設定的視為相同。"""
+    try:
+        a, b = json.loads(a), json.loads(b)
+        for d in (a, b):
+            if d["mode"] != "later":
+                d.pop("at", None)           # 沒有定時，時間不重要
+        return a == b
+    except (ValueError, TypeError, KeyError):
+        return True
+
+
+class AddDialog(QDialog):
+    """新增下載。非強制視窗：可以一邊開著，一邊在瀏覽器複製連結與密碼。"""
+    submitted = Signal()
+    dropped = Signal()                  # 按了取消，內容已經清掉
+    SIZES = {False: QSize(760, 610), True: QSize(680, 470)}     # 預設大小：{是否收起更多設定: 大小}
+    PW_WIDTH = 200
+
+    def __init__(self, settings, vault):
+        self.pinned = settings.value("add_top", True, bool)
+        super().__init__(None, Qt.Window | (Qt.WindowStaysOnTopHint if self.pinned else Qt.Widget))
+        self.compact = settings.value("add_compact", True, bool)      # True 時收起「更多設定」
+        self.vault, self.settings = vault, settings
+        self.auto = False               # 正在倒數，視窗沒有打開也要接受密碼
+        self.latest = []                # 最近加入的連結，下載密碼會記給它們
+        self.purposes = lambda: []      # 以前用過的用途，由主視窗提供
+        self.until = 0.0
+        self.recent = []                # 最近加入、還沒有密碼的連結；下一次複製的文字會填給它們
+        self.setWindowTitle(tr("新增下載"))
+        self.setWindowIcon(icon("app"))
+        box = QVBoxLayout(self)
+        box.setContentsMargins(18, 16, 18, 16)
+        box.setSpacing(10)
+        self.b_paste, self.b_del, self.b_mode, self.b_pin = b_paste, b_del, *_ = [QPushButton() for _ in range(4)]
+        self.eye = QPushButton(checkable=True)
+        head = QHBoxLayout()
+        self.hint = QLabel(tr("壓縮檔沒有密碼就留空。連結需要下載密碼時，加入後按清單上的「輸入密碼」"), wordWrap=True)
+        self.hint.setMinimumWidth(130)
+        head.addWidget(self.hint, 1); head.addStretch()
+        for b in (self.eye, b_paste, b_del, self.b_pin):
+            head.addWidget(b)
+        for b in (self.eye, b_paste, b_del, self.b_mode, self.b_pin):
+            b.setAutoDefault(False)
+        self.b_mode.setObjectName("link"); self.b_mode.clicked.connect(lambda: self.set_compact(not self.compact))
+        self.b_pin.clicked.connect(lambda: self.set_pinned(not self.pinned))
+        box.addLayout(head)
+        self.table = t = QTableWidget(1, 2)
+        t.setHorizontalHeaderLabels([tr("連結"), tr("解壓縮密碼")])
+        t.horizontalHeader().setStretchLastSection(True)       # 拖曳兩欄中間的線調整寬度
+        t.horizontalHeader().setMinimumSectionSize(80)
+        t.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        t.horizontalHeader().setHighlightSections(False)
+        t.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        t.setMinimumHeight(72)
+        self.pw_width, self.fitting = settings.value("add_pw_width", self.PW_WIDTH, int), False
+        t.horizontalHeader().sectionResized.connect(self.dragged)
+        t.viewport().installEventFilter(self)
+        t.verticalHeader().hide(); t.verticalHeader().setDefaultSectionSize(34)
+        t.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.AnyKeyPressed
+                          | QAbstractItemView.SelectedClicked | QAbstractItemView.EditKeyPressed)
+        t.setTabKeyNavigation(False)
+        t.itemChanged.connect(self.edited)
+        self.mask = MaskDelegate(t)
+        t.setItemDelegateForColumn(1, self.mask)
+        self.eye.toggled.connect(self.show_passwords)
+        box.addWidget(t, 1)
+        b_paste.clicked.connect(self.paste); b_del.clicked.connect(self.remove_rows)
+        a = QAction(t); a.setShortcut(QKeySequence.Paste); a.setShortcutContext(Qt.WidgetShortcut)
+        a.triggered.connect(self.paste); t.addAction(a)
+        self.result = QLabel(wordWrap=True)
+        box.addWidget(self.result)
+        self.grown = 0                      # 視窗為了顯示說明多出來的高度，不算進記住的大小
+        self.known, self.past = {}, ""      # 沒有放進來的連結 {連結: (密碼, 說明)}，以及「以前下載過」的說明
+        self.notice = QLabel(objectName="notice", wordWrap=True, textFormat=Qt.RichText); self.notice.hide()
+        self.notice.linkActivated.connect(lambda _: self.add_pairs([(link, pw) for link, (pw, _) in self.known.items()]))
+        box.addWidget(self.notice)
+
+        self.form = form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        form.setVerticalSpacing(10)
+        self.folder = QLineEdit(settings.value("folder", default_folder()))
+        self.folder.textChanged.connect(self.check)
+        pick = QPushButton(tr("瀏覽…")); pick.setAutoDefault(False); pick.clicked.connect(self.pick)
+        form.addRow(tr("儲存到："), row_of(self.folder, pick, stretch=self.folder))
+        self.space = QLabel(objectName="hint")
+        form.addRow("", self.space)
+        self.purpose = QLineEdit(maxLength=100, placeholderText=tr("可不填，例如：客戶 A 的測試影片"))
+        self.arrows = [recall(self.folder, self.folders, tr("最近用過的資料夾")), recall(self.purpose, lambda: self.purposes(), tr("以前寫過的用途"))]
+        self.hints = QCompleter(self); self.hints.setModel(QStringListModel(self.hints))
+        self.hints.setCaseSensitivity(Qt.CaseInsensitive); self.hints.setFilterMode(Qt.MatchContains)
+        self.purpose.setCompleter(self.hints)
+        self.purpose.textEdited.connect(lambda _: self.hints.model().setStringList(self.purposes()))
+        form.addRow(tr("用途："), self.purpose)
+        self.has_exp = QCheckBox(tr("我知道到期日"))
+        self.exp = QDateTimeEdit(QDateTime.currentDateTime().addDays(7), calendarPopup=True)
+        self.exp.setDisplayFormat("yyyy-MM-dd HH:mm")
+        self.exp.setEnabled(False)
+        self.has_exp.toggled.connect(self.exp.setEnabled)
+        self.exp_row = row_of(self.has_exp, self.exp)
+        form.addRow(tr("到期日："), self.exp_row)
+        self.now = QRadioButton(tr("立即開始"), checked=True)
+        self.manual = QRadioButton(tr("先加入，不下載"))
+        self.later = QRadioButton(tr("定時開始"))
+        self.at = QTimeEdit(QTime(23, 0))
+        self.at.setDisplayFormat("HH:mm"); self.at.setEnabled(False)
+        self.when = QLabel(objectName="hint")
+        self.later.toggled.connect(self.at.setEnabled)
+        for signal in (self.later.toggled, self.manual.toggled, self.at.timeChanged, self.has_exp.toggled, self.exp.dateTimeChanged):
+            signal.connect(self.show_when)
+        self.start_row = row_of(self.now, self.manual, self.later, self.at)
+        form.addRow(tr("開始方式："), self.start_row)
+        form.addRow("", self.when)
+        box.addLayout(form)
+        self.direct = QCheckBox(tr("以後直接下載，不用再開這個視窗"))
+        self.direct.setToolTip(tr("按「加入下載」後生效。之後複製連結會倒數 {0} 秒再自動加入，可以取消，也能在「選項」改回來", AUTO_WAIT))
+        box.addWidget(self.direct)
+        self.offer()
+        self.brief = QLabel(objectName="hint")      # 收起「更多設定」時，用一行字說明改過的設定
+
+        self.ok = QPushButton(tr("加入下載"), default=True)
+        keep = QPushButton(tr("存成草稿")); cancel = QPushButton(tr("取消"))
+        keep.setToolTip(tr("關閉視窗但保留全部內容，下次開啟時還在"))
+        for b in (keep, cancel):
+            b.setAutoDefault(False)
+        row = QHBoxLayout(); row.addWidget(self.b_mode); row.addWidget(self.brief, 1)
+        for b in (self.ok, keep, cancel):
+            row.addWidget(b)
+        box.addLayout(row)
+        self.ok.clicked.connect(self.submitted.emit)
+        keep.clicked.connect(self.keep)
+        cancel.clicked.connect(self.reject)
+        self.use_defaults()
+        if vault.pending:
+            self.restore(settings.value("draft", ""))
+        self.add_pairs(vault.pending)
+        self.check()
+        self.set_compact(self.compact, first=True)
+        self.place()
+
+    def offer(self):
+        """還沒開啟「直接下載」時才顯示那個勾選；每次打開都要重新勾，避免不小心開啟。"""
+        self.direct.setChecked(False)
+        self.direct.setVisible(self.settings.value("watch", True, bool) and not self.settings.value("auto", False, bool))
+
+    # ---------- 視窗大小 ----------
+    def _key(self):
+        return "add_size_compact" if self.compact else "add_size"
+
+    def set_compact(self, on, first=False):
+        """收起或展開到期日和開始方式。兩種模式各自記住大小。"""
+        if not first:
+            if self.isMaximized():
+                self.showNormal()
+            self.save_size()
+            self.compact = on
+            self.settings.setValue("add_compact", on)
+        for w in (self.exp_row, self.start_row):
+            self.form.setRowVisible(w, not on)
+        self.show_when()
+        size = self.settings.value(self._key())
+        size = size if isinstance(size, QSize) and size.isValid() else self.SIZES[on]
+        self.captions(size.width())         # 先換成圖示，才縮得到那麼小
+        self.setMinimumHeight(0)            # 由 resizeEvent 重新計算
+        self.layout().activate()
+        self.resize(size.width(), size.height() + self.grown)
+        if self.isVisible():
+            self.keep_on_screen(self.pos())
+
+    def set_pinned(self, on):
+        """切換是否固定在最上層。Windows 會重新建立視窗，要再顯示一次。"""
+        shown, pos = self.isVisible(), self.pos()
+        self.pinned = on
+        self.settings.setValue("add_top", on)
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, on)
+        self.captions()
+        if shown:
+            self.setAttribute(Qt.WA_ShowWithoutActivating, False)
+            self.move(pos)
+            self.show()
+
+    def save_size(self):
+        if self.isMaximized() or self.isMinimized() or self.isFullScreen():
+            return
+        self.settings.setValue(self._key(), QSize(self.width(), self.height() - self.grown))
+        self.settings.setValue("add_pos", self.pos())
+        self.settings.setValue("add_pw_width", self.pw_width)
+
+    def place(self):
+        """放回上次的位置；沒有紀錄時由系統決定。"""
+        pos = self.settings.value("add_pos")
+        if isinstance(pos, QPoint):
+            self.keep_on_screen(pos)
+
+    def keep_on_screen(self, pos):
+        """外接螢幕拔掉或解析度改變時，移回看得到的地方。"""
+        middle = QPoint(pos.x() + self.width() // 2, pos.y() + 20)
+        screen = QGuiApplication.screenAt(middle)
+        area = (screen or QGuiApplication.primaryScreen()).availableGeometry()
+        edge = self.frameGeometry().size() - self.size()
+        x, y = edge.width(), max(edge.height(), 32)     # 還沒顯示過時不知道標題列多高，先估 32
+        self.resize(min(self.width(), area.width() - x), min(self.height(), area.height() - y))
+        w, h = self.width() + x, self.height() + y
+        if screen is None:
+            pos = area.center() - QPoint(w // 2, h // 2)
+        self.move(max(area.left(), min(pos.x(), area.right() + 1 - w)), max(area.top(), min(pos.y(), area.bottom() + 1 - h)))
+
+    def default_size(self):
+        for key in ("add_size", "add_size_compact", "add_pos", "add_pw_width"):
+            self.settings.remove(key)
+        self.pw_width = self.PW_WIDTH
+        self.resize(self.SIZES[self.compact].width(), self.SIZES[self.compact].height() + self.grown)
+        self.fit()
+        self.keep_on_screen(QPoint(-10**6, -10**6))     # 不在任何螢幕上，所以會放到正中間
+
+    def hideEvent(self, e):
+        self.save_size()
+        if not e.spontaneous():             # 縮到工作列不算關閉
+            self.known, self.past = {}, ""
+            self.show_notice()
+        super().hideEvent(e)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.captions()
+        self.tight()
+
+    def eventFilter(self, w, e):
+        if e.type() == QEvent.Resize:
+            self.fit()
+        return super().eventFilter(w, e)
+
+    def fit(self):
+        """密碼欄維持使用者調整的寬度，視窗變窄時最多占 45%。"""
+        w = self.table.viewport().width()
+        self.fitting = True
+        self.table.setColumnWidth(0, w - max(80, min(self.pw_width, w * 45 // 100)))
+        self.fitting = False
+
+    def dragged(self, column, _, size):
+        if column == 0 and not self.fitting:
+            w = self.table.viewport().width()
+            self.pw_width = max(80, w - size)
+            if w - size < 80:
+                self.fit()
+
+    def tight(self):
+        """說明文字換行後需要的高度也算進最小高度，縮小時才不會重疊。"""
+        self.layout().activate()
+        self.setMinimumHeight(max(0, self.layout().totalMinimumHeightForWidth(self.width())))
+
+    def captions(self, width=None):
+        """視窗窄的時候，按鈕只顯示圖示，也不顯示說明文字。"""
+        words, width = tr("顯示密碼") + tr("貼上") + tr("移除選取"), width or self.width()
+        text = width >= self.fontMetrics().horizontalAdvance(words) + 480   # 英文比較長
+        self.hint.setVisible(width >= 560)
+        shown = self.eye.isChecked()
+        for b, kind, name, tip, words in (
+                (self.eye, "eye", tr("隱藏密碼") if shown else tr("顯示密碼"), "", text),
+                (self.b_paste, "paste", tr("貼上"), "", text),
+                (self.b_del, "remove", tr("移除選取"), "", text),
+                (self.b_mode, "closed" if self.compact else "shut", tr("更多設定") if self.compact else tr("精簡設定"), tr("到期日和開始方式"), True),
+                (self.b_pin, "pin" if self.pinned else "unpin", tr("取消固定在最上層") if self.pinned else tr("固定在最上層"), "", False)):
+            b.setIcon(icon(kind, "blue" if kind == "pin" else "icon"))
+            b.setText(name if words else "")
+            b.setToolTip(tip or name); b.setAccessibleName(name)
+
+    def show_brief(self):
+        """收起來的設定不是「立即開始」時，要看得到。"""
+        how = [self.when.text() if self.later.isChecked() else tr("先加入，不下載") if self.manual.isChecked() else ""]
+        if self.has_exp.isChecked():
+            how.append(tr("{0} 到期", self.exp.dateTime().toString("MM-dd HH:mm")))
+        self.brief.setText(tr("、").join(x for x in how if x) if self.compact else "")
+        self.brief.setToolTip(self.brief.text())
+
+    def use_defaults(self):
+        """開始方式回到「選項」裡設定的預設值。"""
+        self.at.setTime(QTime.fromString(self.settings.value("start_time", "23:00"), "HH:mm"))
+        {"manual": self.manual, "later": self.later}.get(self.settings.value("start", "now"), self.now).setChecked(True)
+
+    def show_when(self, *_):
+        self.when.setText(tr("{0} 開始", when_text(next_at(self.at.time()))) if self.later.isChecked() else "")
+        self.form.setRowVisible(self.when, self.later.isChecked() and not self.compact)
+        self.show_brief()
+
+    def show_passwords(self, on):
+        self.mask.shown = on
+        self.captions()
+        self.table.viewport().update()
+
+    def retheme(self):
+        self.setWindowIcon(icon("app")); self.captions()
+        for a in self.arrows:
+            a.setIcon(icon("open", "gray"))
+        self.say(*self.said); self.show_notice()
+        self.check()
+
+    # ---------- 表格 ----------
+    def cell(self, r, c):
+        it = self.table.item(r, c)
+        return it.text().strip() if it else ""
+
+    def pairs(self):
+        """[(連結, 解壓縮密碼)]，只含格式正確的連結；重複的連結合併。"""
+        out = {}
+        for r in range(self.table.rowCount()):
+            if m := LINK.fullmatch(self.cell(r, 0)):
+                link = clean_link(m)
+                out[link] = out.get(link) or self.cell(r, 1)
+        return list(out.items())
+
+    def set_row(self, r, link, pw):
+        for c, text in enumerate((link, pw)):
+            self.table.setItem(r, c, QTableWidgetItem(text))
+
+    def add_pairs(self, pairs):
+        pairs = list(pairs)
+        self.table.blockSignals(True)
+        rows = {self.cell(r, 0): r for r in range(self.table.rowCount()) if self.cell(r, 0)}
+        for link, pw in pairs:
+            pw = pw or self.vault.archive.get(link, "")
+            if link in rows:
+                r = rows[link]
+                self.set_row(r, link, pw or self.cell(r, 1))
+                continue
+            r = next((i for i in range(self.table.rowCount()) if not self.cell(i, 0) and not self.cell(i, 1)), None)
+            if r is None:
+                r = self.table.rowCount()
+                self.table.insertRow(r)
+            self.set_row(r, link, pw)
+            rows[link] = r
+        self.table.blockSignals(False)
+        self.check()
+        if hit := self.known.keys() & {link for link, _ in pairs}:
+            for link in hit:
+                del self.known[link]
+            self.show_notice()
+        if pairs:
+            self.expect([link for link, _ in pairs])
+
+    def explain(self, known, past=""):
+        """說明哪些連結沒有放進來。一直顯示到視窗關閉，不會被其他訊息蓋掉。"""
+        self.known.update(known)
+        self.past = past or self.past
+        self.show_notice()
+
+    def show_notice(self):
+        rows = [html.escape(text) for _, text in self.known.values()]
+        text = []
+        if rows:
+            text = [f"<b>{html.escape(tr('有 {0} 個連結沒有放進來，因為已經在清單裡：', len(rows)))}</b>", *("• " + x for x in rows[:3])]
+            if len(rows) > 3:
+                text.append(html.escape(tr("…還有 {0} 個（滑鼠移上來可以看全部）", len(rows) - 3)))
+            text.append(f'<a href="#" style="color:{color("blue")}">{html.escape(tr("仍要加入，重新下載"))}</a>')
+        if self.past:
+            text.append(html.escape(self.past))
+        self.notice.setText("<br>".join(text)); self.notice.setToolTip("<br>".join(rows) if len(rows) > 3 else "")
+        self.notice.setVisible(bool(text))
+        self.tight()
+        before, self.grown = self.grown, self.notice.heightForWidth(self.width() - 36) + 10 if text else 0
+        if self.grown != before and not self.isMaximized():     # 視窗跟著變高，連結表格才不會被擠小
+            self.resize(self.width(), self.height() + self.grown - before)
+            if self.isVisible():
+                self.keep_on_screen(self.pos())
+
+    def expect(self, links):
+        """接下來複製的文字當成這些連結的密碼；已經有密碼的不算。"""
+        have = dict(self.pairs())
+        self.latest = [x for x in links if x in have]
+        self.recent = [x for x in links if x in have and not have[x]]
+        self.until = time.monotonic() + CLIP_WAIT
+        if self.recent and self.settings.value("next_pw", True, bool):
+            self.say(tr("✓ 已偵測到連結。壓縮檔有密碼的話，現在去複製，會自動填入"), "blue")
+
+    def edited(self, item):
+        """使用者直接在表格輸入。"""
+        self.check()
+        if item.column() == 0 and (m := LINK.fullmatch(self.cell(item.row(), 0))):
+            self.expect([clean_link(m)])
+
+    def check(self, *_):
+        t = self.table
+        t.blockSignals(True)
+        extra, bad = [], 0
+        for r in range(t.rowCount()):
+            text = self.cell(r, 0)
+            if text and not LINK.fullmatch(text) and (found := take_links(text)):
+                self.set_row(r, found[0][0], found[0][1] or self.cell(r, 1))    # 整理夾雜文字的貼上內容
+                extra += found[1:]
+            elif text and not LINK.fullmatch(text):
+                bad += 1
+            if it := t.item(r, 0):
+                it.setForeground(QColor(color("red" if text and not LINK.search(text) else "text")))
+        if not t.rowCount() or self.cell(t.rowCount() - 1, 0):
+            t.insertRow(t.rowCount())       # 最後永遠留一列空白
+        t.blockSignals(False)
+        if extra:
+            self.add_pairs(extra)
+            return
+        n = len(self.pairs())
+        if bad:
+            self.say(tr("有 {0} 個連結格式不正確（紅字），請修正或移除", bad), "red")
+        elif n:
+            self.say(tr("✓ 找到 {0} 個有效連結", n), "green")
+        else:
+            self.say(tr("在這裡貼上連結，或直接在瀏覽器複製連結"), "gray")
+        folder = self.folder.text().strip()
+        self.free = free = free_space(folder) if folder and os.path.isabs(folder) else None
+        self.space.setStyleSheet("" if free is not None else f"color:{color('red')}")
+        self.space.setText(tr("磁碟可用空間 {0}", human(free)) if free is not None else tr("請選擇有效的資料夾"))
+        self.ok.setEnabled(bool(n) and not bad and free is not None)
+
+    def say(self, text, tone):
+        self.said = (text, tone)
+        self.result.setText(text)
+        self.result.setStyleSheet(f"color:{color(tone)}")
+        self.tight()
+
+    def paste(self):
+        text = QGuiApplication.clipboard().text()
+        r = self.table.currentRow()
+        if found := take_links(text):
+            self.add_pairs(found)
+        elif self.table.currentColumn() == 1 and r >= 0 and self.cell(r, 0) and looks_like_password(text):
+            self.table.setItem(r, 1, QTableWidgetItem(text.strip()))
+        else:
+            self.say(tr("剪貼簿裡沒有 transfer.it 連結"), "red")
+
+    def remove_rows(self):
+        for r in sorted({i.row() for i in self.table.selectedIndexes()}, reverse=True):
+            self.table.removeRow(r)
+        self.check()
+
+    # ---------- 剪貼簿 ----------
+    def capture_links(self, found):
+        self.add_pairs(found)
+        self.remember()
+
+    def capture_password(self, text):
+        """回傳等待套用的連結；只有一個時直接填入，多個時由主視窗先詢問。"""
+        have = dict(self.pairs())
+        links = [x for x in self.recent if x in have and not have[x]]     # 已手動填寫的不覆蓋
+        if not (self.isVisible() or self.auto) or not links or time.monotonic() > self.until or not copied_password(text):
+            return []
+        self.recent = []
+        if len(links) == 1:
+            self.apply_password(links, text)
+        return links
+
+    def capture_key(self, text):
+        """單獨複製的「下載密碼：…」，記給最近加入的連結。"""
+        m = DOWNLOAD_PW.fullmatch(text.strip())
+        if not m or not (self.isVisible() or self.auto) or not self.latest or time.monotonic() > self.until:
+            return False
+        link_keys.update(dict.fromkeys(self.latest, whole_password(m[1])))
+        self.say(tr("✓ 已記住下載密碼，讀取連結時會自動使用，不會存檔"), "blue")
+        return True
+
+    def apply_password(self, links, text):
+        have = dict(self.pairs())       # 詢問期間可能已移除或自己填好
+        links = [x for x in links if x in have and not have[x]]
+        if not links:
+            return
+        self.add_pairs([(x, copied_password(text)) for x in links])
+        self.say(tr("✓ 已把剛複製的文字填入解壓縮密碼。可按「顯示密碼」確認，不是密碼就清除"), "blue")
+        self.remember()
+
+    def forget_passwords(self):
+        self.table.blockSignals(True)
+        for r in range(self.table.rowCount()):
+            if self.cell(r, 1):
+                self.table.item(r, 1).setText("")
+        self.table.blockSignals(False)
+
+    def details(self):
+        """連結以外的內容，和連結一起保存。"""
+        mode = "later" if self.later.isChecked() else "manual" if self.manual.isChecked() else "now"
+        return json.dumps({"folder": self.folder.text().strip(), "purpose": self.purpose.text(), "expiry": self.expiry(),
+                           "mode": mode, "at": self.at.time().toString("HH:mm")}, ensure_ascii=False)
+
+    def restore(self, text):
+        """還原 details 保存的內容；格式不對的部分維持預設值。"""
+        try:
+            d = json.loads(text)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(d, dict):
+            return
+        if isinstance(d.get("folder"), str) and d["folder"]:
+            self.folder.setText(d["folder"])
+        if isinstance(d.get("purpose"), str):
+            self.purpose.setText(d["purpose"])
+        if "expiry" in d:
+            valid = type(d["expiry"]) in (int, float) and 0 < d["expiry"] < 2**40
+            self.has_exp.setChecked(valid)
+            if valid:
+                self.exp.setDateTime(QDateTime.fromSecsSinceEpoch(int(d["expiry"])))
+        if (at := QTime.fromString(str(d.get("at", "")), "HH:mm")).isValid():
+            self.at.setTime(at)
+        if radio := {"now": self.now, "manual": self.manual, "later": self.later}.get(str(d.get("mode"))):
+            radio.setChecked(True)
+
+    def stop_waiting(self):
+        """等密碼的時間到了：不再提示會自動填入。"""
+        if self.recent and time.monotonic() > self.until:
+            self.recent = []
+            self.check()
+
+    def remember(self):
+        self.vault.pending = self.pairs()
+        if self.vault.pending:
+            self.settings.setValue("draft", self.details())
+        else:
+            self.settings.remove("draft")
+        self.vault.save()
+
+    def keep(self):
+        self.recent = []                # 視窗關掉後，不再把複製的文字當成密碼
+        self.remember()
+        self.hide()
+
+    def reject(self):                   # 取消、Esc
+        self.vault.pending = []
+        self.vault.save()
+        self.reset()
+        self.settings.remove("draft")
+        self.hide()
+        self.dropped.emit()
+
+    def closeEvent(self, e):            # 按 X 視為存成草稿，避免誤關遺失
+        self.keep()
+        e.ignore()
+
+    def folders(self):
+        """最近用過的儲存資料夾，不含目前這個。"""
+        now = os.path.normcase(self.folder.text().strip())
+        return [x for x in recent_folders(self.settings) if os.path.normcase(x) != now]
+
+    def use_folder(self, folder):
+        self.folder.setText(folder)
+        keep_folder(self.settings, folder)
+
+    def reset(self):
+        self.recent = []
+        self.table.setRowCount(0)
+        self.purpose.clear()
+        self.has_exp.setChecked(False)
+        self.use_defaults()
+        self.check()
+
+    def pick(self):
+        d = QFileDialog.getExistingDirectory(self, tr("選擇儲存資料夾"), self.folder.text())
+        if d:
+            self.folder.setText(os.path.normpath(d))
+
+    def expiry(self):
+        return self.exp.dateTime().toSecsSinceEpoch() if self.has_exp.isChecked() else None
+
+
+class PickDialog(QDialog):
+    """下載前勾選檔案。"""
+
+    def __init__(self, parent, tasks, shortage, reserve=GB):
+        super().__init__(parent)
+        self.reserve = reserve
+        self.shortage = shortage        # 函式：(下載還差, 含解壓縮還差, 說明)
+        self.setWindowTitle(tr("選擇要下載的檔案"))
+        self.resize(680, 500)
+        box = QVBoxLayout(self); box.setContentsMargins(18, 16, 18, 16); box.setSpacing(10)
+        self.tree = t = QTreeWidget(columnCount=2)
+        t.setHeaderLabels([tr("檔案"), tr("大小")])
+        t.header().setStretchLastSection(False)
+        t.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        t.setColumnWidth(1, 100)
+        self.rows = []
+        groups = {}
+        for task in tasks:
+            if task.link not in groups:
+                top = QTreeWidgetItem([group_title(task), ""])
+                top.setFlags(top.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
+                t.addTopLevelItem(top)
+                groups[task.link] = top
+            it = QTreeWidgetItem(["/".join([*task.inside, task.name]), human(task.size)])
+            it.setTextAlignment(1, int(Qt.AlignRight | Qt.AlignVCenter))
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(0, Qt.Checked)
+            groups[task.link].addChild(it)
+            self.rows.append((it, task))
+        for link, top in groups.items():
+            top.setText(1, human(sum(x.size for _, x in self.rows if x.link == link)))
+            top.setTextAlignment(1, int(Qt.AlignRight | Qt.AlignVCenter))
+        t.expandAll()
+        box.addWidget(t, 1)
+        row = QHBoxLayout()
+        self.total = QLabel()
+        for text, slot in ((tr("全選"), lambda: self.mark(lambda _: True)), (tr("全不選"), lambda: self.mark(lambda _: False)),
+                           (tr("反選"), lambda: self.mark(lambda on: not on))):
+            b = QPushButton(text); b.setAutoDefault(False); b.clicked.connect(slot)
+            row.addWidget(b)
+        row.addStretch()
+        box.addLayout(row)
+        self.space = QLabel(wordWrap=True)
+        box.addWidget(self.total); box.addWidget(self.space)
+        self.always = QCheckBox(tr("以後不用問，直接下載全部（可在「選項」改回來）"))
+        row = QHBoxLayout(); row.addWidget(self.always); row.addStretch()
+        self.ok = QPushButton(tr("下載勾選的檔案"), default=True)
+        cancel = QPushButton(tr("取消")); cancel.setAutoDefault(False)
+        row.addWidget(self.ok); row.addWidget(cancel)
+        box.addLayout(row)
+        self.ok.clicked.connect(self.accept); cancel.clicked.connect(self.reject)
+        t.itemChanged.connect(self.count)
+        self.count()
+
+    def mark(self, rule):
+        self.tree.blockSignals(True)
+        for it, _ in self.rows:
+            it.setCheckState(0, Qt.Checked if rule(it.checkState(0) == Qt.Checked) else Qt.Unchecked)
+        self.tree.blockSignals(False)
+        self.tree.viewport().update()
+        self.count()
+
+    def chosen(self):
+        return [task for it, task in self.rows if it.checkState(0) == Qt.Checked]
+
+    def count(self, *_):
+        c = self.chosen()
+        self.total.setText(tr("已勾選 {0} / {1} 個檔案，共 {2}", len(c), len(self.rows), human(sum(t.size for t in c))))
+        down, full, _ = self.shortage(c)
+        free = tr("「{0}」可用 {1}", self.rows[0][1].folder, human(free_space(self.rows[0][1].folder) or 0))
+        text, tone = ((tr("{0}，空間不足，下載還差 {1}", free, human(down)), "red") if down else
+                       (tr("{0}，夠下載，但解壓縮可能還差約 {1}", free, human(full)), "amber") if full else (tr("{0}，空間足夠", free), "green"))
+        self.space.setText(text + tr("（已計入清單中等待的檔案，並保留 {0} GB）", self.reserve // GB))
+        self.space.setStyleSheet(f"color:{color(tone)}")
+        self.ok.setEnabled(bool(c))
+
+
+class OptionsDialog(QDialog):
+    def __init__(self, parent, settings, vault):
+        super().__init__(parent)
+        self.settings, self.vault = settings, vault
+        self.setWindowTitle(tr("選項"))
+        self.setMinimumWidth(720)
+        box = QVBoxLayout(self); box.setContentsMargins(16, 14, 16, 14); box.setSpacing(12)
+        self.tabs = QTabWidget()
+        box.addWidget(self.tabs)
+        get = settings.value
+
+        def page(name):
+            w = QWidget(); f = QFormLayout(w)
+            f.setContentsMargins(18, 18, 18, 18); f.setVerticalSpacing(12); f.setHorizontalSpacing(12)
+            f.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tabs.addTab(w, name)
+            return f
+
+        def narrow(w):
+            w.setMinimumWidth(130)
+            return row_of(w)
+
+        def combo(key, default, items):
+            c = QComboBox()
+            for value, text in items:
+                c.addItem(text, value)
+            c.setCurrentIndex(max(0, c.findData(get(key, default))))
+            return c
+
+        def button(text, slot):
+            b = QPushButton(text); b.setAutoDefault(False); b.clicked.connect(slot)
+            return b
+
+        def tick(key, default, text):
+            c = QCheckBox(text, checked=get(key, default, bool))
+            f.addRow("", c)
+            return c
+
+        self.advanced = []              # (分頁, 名稱, 是否和預設值不同)，用來提醒哪些進階設定還在作用
+
+        def adv(w, default, name=""):
+            """登記一項進階設定。"""
+            box = isinstance(w, QCheckBox)
+            same = w.isChecked if box else w.currentData if isinstance(w, QComboBox) else w.value
+            (w.toggled if box else w.currentIndexChanged if isinstance(w, QComboBox) else w.valueChanged).connect(lambda *_: self.mark())
+            self.advanced.append((self.tabs.count() - 1, name or w.text(), lambda: same() != default))
+
+        def clock_edit(key, default):
+            return QTimeEdit(QTime.fromString(get(key, default), "HH:mm"), displayFormat="HH:mm")
+
+        def period(key, text, start, end):
+            """「每天某段時間」的勾選框和兩個時間。"""
+            box = QCheckBox(text, checked=get(key, False, bool))
+            a, b = clock_edit(*start), clock_edit(*end)
+            for w in (a, b):
+                w.setEnabled(box.isChecked()); box.toggled.connect(w.setEnabled)
+            return box, a, b
+
+        def speed(key):
+            return QDoubleSpinBox(minimum=0, maximum=1000, singleStep=1, decimals=1, suffix=" MB/s", specialValueText=tr("不限制"),
+                                  value=get(key, 0.0, float))
+
+        # ---- 常用
+        f = page(tr("常用"))
+        self.folder = QLineEdit(get("folder", default_folder()))
+        f.addRow(tr("儲存資料夾："), row_of(self.folder, button(tr("瀏覽…"), lambda: self.pick(self.folder)), stretch=self.folder))
+        self.jobs = QSpinBox(minimum=1, maximum=20, suffix=tr(" 個"), value=get("jobs", 3, int))
+        f.addRow(tr("同時下載："), narrow(self.jobs))
+        self.limit = speed("limit")
+        f.addRow(tr("總速度上限："), narrow(self.limit))
+        self.unzip = tick("unzip", True, tr("下載完成後自動解壓縮"))
+        self.tool_hint = QLabel(wordWrap=True, openExternalLinks=True)      # 有問題時才顯示
+        f.addRow("", self.tool_hint)
+        self.b_seven = SevenButton(self.search_tool)
+        f.addRow("", row_of(self.b_seven))
+        self.after = combo("x_after", "keep", [("keep", tr("保留壓縮檔")), ("delete", tr("直接刪除壓縮檔（節省空間，無法復原）")),
+                                               ("recycle", tr("移到資源回收筒（清空後才會釋放空間）"))])
+        f.addRow(tr("解壓縮成功後："), self.after)
+        self.watch = tick("watch", True, tr("自動偵測複製的 transfer.it 連結"))
+        self.auto = tick("auto", False, tr("複製連結後直接下載，不用確認（{0} 秒內可以取消）", AUTO_WAIT))
+        self.auto.setToolTip(tr("使用目前的儲存資料夾和開始方式，連結裡的檔案全部下載。以前下載過的連結仍會先問"))
+        self.auto.setEnabled(self.watch.isChecked()); self.watch.toggled.connect(self.auto.setEnabled)
+        self.startup = QCheckBox(tr("開機時自動啟動"), checked=bool(system.startup_command()))
+        self.startup.setEnabled(os.name == "nt")
+        f.addRow("", self.startup)
+        self.lang = combo("lang", "auto", [("auto", tr("跟隨 Windows")), ("zh", tr("繁體中文")), ("en", "English")])
+        f.addRow(tr("語言（Language）："), narrow(self.lang))
+        self.look = combo("theme", "auto", [("auto", tr("跟隨 Windows")), ("light", tr("淺色")), ("dark", tr("深色"))])
+        f.addRow(tr("外觀："), narrow(self.look))
+
+        # ---- 以下是進階：下載與儲存
+        f = page(tr("下載與儲存"))
+        self.retry = QSpinBox(minimum=0, maximum=50, suffix=tr(" 次"), value=get("retry", 5, int))
+        self.retry.setToolTip(tr("連續這麼多次都沒有進展，才會標示為失敗"))
+        f.addRow(tr("失敗重試："), narrow(self.retry))
+        self.dup = combo("dup", "ask", [("ask", tr("每次詢問")), ("skip", tr("自動略過")), ("again", tr("重新下載，保留兩份"))])
+        f.addRow(tr("下載過的檔案："), self.dup)
+        self.pick_files = tick("pick", True, tr("連結裡有多個檔案時，先讓我勾選"))
+        self.group = tick("group", True, tr("同一個連結的檔案收成一組"))
+        self.clear_done = tick("clear_done", False, tr("完成後自動從清單移除"))
+        self.clear_done.setToolTip(tr("下載和解壓縮都成功才會移除，檔案不會刪除。之後可以從「下載紀錄」找到"))
+
+        self.naming = combo("naming", "title", [("title", tr("只用標題")), ("code", tr("標題加上連結代碼")), ("none", tr("不建立，直接存到儲存資料夾"))])
+        f.addRow(tr("每個連結的資料夾："), self.naming)
+        self.sample = QLabel(objectName="hint", wordWrap=True)
+        f.addRow("", self.sample)
+        self.reserve = QSpinBox(minimum=1, maximum=2000, suffix=" GB", value=get("reserve", 1, int))
+        self.reserve.setToolTip(tr("下載和解壓縮都不會用到這些空間，避免磁碟被塞滿"))
+        f.addRow(tr("磁碟至少保留："), narrow(self.reserve))
+        adv(self.retry, 5, tr("失敗重試")); adv(self.dup, "ask", tr("下載過的檔案"))
+        adv(self.pick_files, True); adv(self.group, True); adv(self.clear_done, False)
+        adv(self.naming, "title", tr("每個連結的資料夾")); adv(self.reserve, 1, tr("磁碟至少保留"))
+
+        # ---- 排程與速度
+        f = page(tr("排程與速度"))
+        self.begin = combo("start", "now", [("now", tr("立即開始")), ("manual", tr("先加入，不下載")), ("later", tr("定時開始"))])
+        self.begin.setMinimumWidth(130)
+        self.begin.setToolTip(tr("新增下載時預先選好的方式，每次加入時仍可以改"))
+        self.begin_at = clock_edit("start_time", "23:00")
+        self.begin.currentIndexChanged.connect(lambda _: self.begin_at.setVisible(self.begin.currentData() == "later"))
+        self.begin_at.setVisible(self.begin.currentData() == "later")
+        f.addRow(tr("開始方式："), row_of(self.begin, self.begin_at))
+        self.window, self.w_start, self.w_end = period("window", tr("只在每天這個時段下載"), ("w_start", "23:00"), ("w_end", "07:00"))
+        f.addRow(tr("下載時段："), row_of(self.window, self.w_start, QLabel(tr("到")), self.w_end))
+        self.slow, self.s_start, self.s_end = period("slow", tr("每天這個時段放慢"), ("s_start", "08:00"), ("s_end", "23:00"))
+        self.slow_limit = speed("slow_limit")
+        self.slow_limit.setMinimum(0.1); self.slow_limit.setSpecialValueText("")
+        self.slow_limit.setValue(get("slow_limit", 5.0, float))
+        self.slow_limit.setEnabled(self.slow.isChecked()); self.slow.toggled.connect(self.slow_limit.setEnabled)
+        f.addRow(tr("分時段限速："), row_of(self.slow, self.s_start, QLabel(tr("到")), self.s_end))
+        f.addRow("", row_of(QLabel(tr("這段時間的上限")), self.slow_limit))
+        self.busy_slow = tick("busy_slow", False, tr("有人用電腦時放慢，離開 {0} 分鐘後全速", AWAY // 60))
+        self.busy_rate = speed("busy_rate")
+        self.busy_rate.setMinimum(0.1); self.busy_rate.setSpecialValueText(""); self.busy_rate.setValue(get("busy_rate", 5.0, float))
+        self.busy_rate.setEnabled(self.busy_slow.isChecked()); self.busy_slow.toggled.connect(self.busy_rate.setEnabled)
+        f.addRow("", row_of(QLabel(tr("使用電腦時的上限")), self.busy_rate))
+        self.busy_unzip = tick("busy_unzip", False, tr("有人用電腦時暫停解壓縮，離開 {0} 分鐘後繼續", AWAY // 60))
+        for w in (self.busy_slow, self.busy_unzip):
+            w.setToolTip(tr("依鍵盤和滑鼠多久沒有動判斷，不會記錄您做了什麼"))
+        self.battery = tick("battery", False, tr("使用電池時暫停，插上電源後繼續"))
+        self.metered = tick("metered", True, tr("使用手機熱點或計量付費網路時提醒"))
+        self.metered.setToolTip(tr("依 Windows 的「計量付費連線」設定判斷。沒有提醒時，請到 Windows 的網路設定開啟"))
+        self.off_action = QComboBox()
+        for key, word in ACTIONS.items():
+            can, word = system.allowed(key), tr(word)[0].upper() + tr(word)[1:]
+            self.off_action.addItem(word if can else tr("{0}（這台電腦無法使用）", word), key)
+            self.off_action.model().item(self.off_action.count() - 1).setEnabled(can)
+        saved = get("off_action", "shutdown")
+        self.off_action.setCurrentIndex(max(0, self.off_action.findData(saved)) if system.allowed(saved) else 0)
+        self.off_action.setMinimumWidth(130)
+        self.off_action.setToolTip(tr("從「工具」選單或工具列開啟「完成後」時，全部完成後要做的事"))
+        f.addRow(tr("全部完成後："), row_of(self.off_action, QLabel(tr("（從「工具」選單開啟後才會執行）"), objectName="hint")))
+        self.off_anyway = tick("off_anyway", False, tr("即使有檔案失敗也執行"))
+        adv(self.begin, "now", tr("開始方式")); adv(self.window, False); adv(self.slow, False); adv(self.busy_slow, False); adv(self.busy_unzip, False); adv(self.battery, False)
+        adv(self.metered, True); adv(self.off_action, "shutdown", tr("全部完成後")); adv(self.off_anyway, False)
+
+        # ---- 連結與密碼
+        f = page(tr("連結與密碼"))
+        self.next_pw = tick("next_pw", True, tr("複製連結後，把下一次複製的文字當成解壓縮密碼"))
+        self.next_pw.setEnabled(self.watch.isChecked()); self.watch.toggled.connect(self.next_pw.setEnabled)
+        self.save_pw = tick("save_pw", True, tr("記住解壓縮密碼（加密儲存在這台電腦）"))
+        self.wiped = False
+        self.wipe = button(tr("清除已儲存的密碼（不含常用密碼）"), lambda: (setattr(self, "wiped", True), self.wipe.setEnabled(False),
+                                                self.wipe.setText(tr("按確定後清除"))))
+        f.addRow("", row_of(self.wipe))
+        self.common = QPlainTextEdit()
+        self.common.setFixedHeight(72); self.common.setTabChangesFocus(True)
+        self.secret = list(vault.common)            # 遮住時保存在這裡，不放進畫面
+        self.b_common = button("", self.show_common)
+        w = QWidget(); lay = QVBoxLayout(w); lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.common); lay.addWidget(row_of(self.b_common)); lay.addStretch()
+        f.addRow(tr("常用解壓縮密碼："), w)
+        self.hide_common(bool(self.secret))
+        adv(self.next_pw, True); adv(self.save_pw, True)
+
+        # ---- 解壓縮
+        f = page(tr("解壓縮"))
+        self.tool = QComboBox(editable=True)            # 列出找到的程式，也能自己輸入路徑
+        self.tool.setInsertPolicy(QComboBox.NoInsert)
+        self.tool.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.tool.addItems(extractor.find_tools())
+        self.tool.setEditText(get("tool", "") or self.tool.itemText(0))
+        f.addRow(tr("解壓縮程式："), row_of(self.tool, button(tr("瀏覽…"), self.pick_tool), button(tr("自動尋找"), self.search_tool),
+                                 stretch=self.tool))
+        self.tool_state = QLabel(wordWrap=True, openExternalLinks=True)
+        f.addRow("", self.tool_state)
+        self.scope = combo("x_scope", "all", [("all", tr("所有壓縮檔")), ("pw", tr("只有填了密碼的"))])
+        f.addRow(tr("適用範圍："), self.scope)
+        self.where = combo("x_where", "beside", [("beside", tr("壓縮檔旁邊，建立同名資料夾")), ("same", tr("和壓縮檔同一層，不另建資料夾")),
+                                                   ("fixed", tr("指定的資料夾"))])
+        f.addRow(tr("解壓縮到："), self.where)
+        self.x_folder = QLineEdit(get("x_folder", ""))
+        self.x_row = row_of(self.x_folder, button(tr("瀏覽…"), lambda: self.pick(self.x_folder)), stretch=self.x_folder)
+        f.addRow("", self.x_row)
+        self.clash = combo("x_clash", "rename", [("rename", tr("兩個都保留，新的名稱加上編號")),
+                                                 ("overwrite", tr("覆蓋同名檔案")), ("skip", tr("不解壓縮"))])
+        f.addRow(tr("已有同名項目時："), self.clash)
+        cores = os.cpu_count() or 1
+        self.level = combo("x_level", "normal", [("quiet", tr("安靜：最多 {0} 個執行緒，讓其他程式優先", extractor.threads("quiet"))),
+                                                 ("normal", tr("一般：最多 {0} 個執行緒", extractor.threads("normal"))),
+                                                 ("full", tr("全速：不限制"))])
+        self.level.setToolTip(tr("這台電腦有 {0} 個執行緒。越安靜，CPU 溫度越低，但需要更久。從下一個壓縮檔開始生效", cores))
+        f.addRow(tr("解壓縮強度："), self.level)
+        self.rest = combo("x_rest", "0", [("0", tr("不休息")), *((str(n), tr("休息 {0} 分鐘", n)) for n in (1, 3, 5))])
+        self.rest.setToolTip(tr("連續解壓縮很多檔案時，讓硬碟降溫。單一大檔案解壓縮途中不會休息"))
+        f.addRow(tr("每組之間："), self.rest)
+        self.auto_join = tick("auto_join", False, tr("不同連結的同名分割檔，不用問就合併"))
+        self.auto_join.setToolTip(tr("開啟「完成後關機」時，不論這個設定都會自動合併，才不會停在詢問視窗"))
+        adv(self.auto_join, False); adv(self.scope, "all", tr("適用範圍")); adv(self.where, "beside", tr("解壓縮到")); adv(self.clash, "rename", tr("已有同名項目時"))
+        adv(self.level, "normal", tr("解壓縮強度")); adv(self.rest, "0", tr("每組之間休息"))
+
+        # ---- 通知
+        f = page(tr("通知"))
+        self.notify = tick("notify", True, tr("全部下載結束時顯示通知"))
+        self.remind = tick("remind", True, tr("檔案快到期時提醒（要有填到期日）"))
+        self.recheck = tick("recheck", True, tr("定期檢查定時任務的連結，失效時通知"))
+        self.news = tick("news", True, tr("自動檢查新版本（每天一次，只提醒，不會自動安裝）"))
+        self.news.setVisible(bool(updates.REPO))
+        for w in (self.notify, self.remind, self.recheck, self.news):
+            adv(w, True)
+
+        # ---- 程式
+        f = page(tr("程式"))
+        self.start_hidden = tick("start_hidden", True, tr("自動啟動時直接縮到右下角"))
+        self.start_hidden.setEnabled(self.startup.isChecked()); self.startup.toggled.connect(self.start_hidden.setEnabled)
+        self.resume = tick("resume", False, tr("開啟程式後，自動繼續未完成的下載"))
+        self.to_tray = tick("to_tray", True, tr("關閉視窗時縮到右下角，繼續下載"))
+        adv(self.start_hidden, True); adv(self.resume, False); adv(self.to_tray, True)
+
+        self.names = [self.tabs.tabText(i) for i in range(self.tabs.count())]
+        self.b_more = QPushButton(objectName="link"); self.b_more.setAutoDefault(False)
+        self.b_more.clicked.connect(lambda: self.show_advanced(not self.more))
+        self.changed = QLabel(objectName="hint"); self.wrong = ""       # wrong：不能按「確定」的原因
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok = bb.button(QDialogButtonBox.Ok)
+        self.ok.setText(tr("確定")); self.ok.setDefault(True)
+        bb.button(QDialogButtonBox.Cancel).setText(tr("取消"))
+        bb.accepted.connect(self.accept); bb.rejected.connect(self.reject)
+        foot = QHBoxLayout(); foot.addWidget(self.b_more); foot.addWidget(self.changed, 1); foot.addWidget(bb)
+        box.addLayout(foot)
+        self.show_advanced(get("options_more", False, bool))
+        self.mark()
+        self.setMinimumWidth(max(720, self.tabs.tabBar().sizeHint().width() + 48))      # 分頁標籤要全部看得到
+        for w in (self.folder, self.x_folder):
+            w.textChanged.connect(self.check)
+        self.tool.editTextChanged.connect(self.check)
+        self.where.currentIndexChanged.connect(self.check)
+        self.naming.currentIndexChanged.connect(self.check)
+        self.check()
+
+    def show_advanced(self, on):
+        """平常只看得到「常用」；按「進階設定」才顯示其他分頁。"""
+        self.more = on
+        self.settings.setValue("options_more", on)
+        if not on:
+            self.tabs.setCurrentIndex(0)
+        self.tabs.tabBar().setVisible(on)
+        self.tabs.setStyleSheet("" if on else "QTabWidget::pane { top: 0; }")      # 沒有分頁標籤時，上方的框線才看得到
+        self.b_more.setIcon(icon("shut" if on else "closed"))
+        self.b_more.setText(tr("精簡設定") if on else tr("進階設定"))
+        self.mark()
+        self.b_more.setToolTip(tr("只顯示常用的設定") if on else tr("顯示全部設定"))
+
+    def mark(self):
+        """標示改過的進階設定，收起來時也知道它們還在作用。"""
+        if not hasattr(self, "changed"):        # 畫面還在建立
+            return
+        hit = [(tab, name) for tab, name, differs in self.advanced if differs()]
+        for i, name in enumerate(self.names):
+            self.tabs.setTabText(i, name + (" •" if any(tab == i for tab, _ in hit) else ""))
+        self.changed.setStyleSheet(f"color:{color('red')}" if self.wrong else "")
+        self.changed.setText(self.wrong if self.wrong or not hit else tr("改過 {0} 項（分頁標示 •）", len(hit)) if self.more else tr("改過 {0} 項", len(hit)))
+        self.changed.setToolTip("\n".join(tr("{0}：{1}", self.names[tab], name) for tab, name in hit))
+
+    def check(self, *_):
+        fixed = self.where.currentData() == "fixed"
+        self.x_row.setVisible(fixed)
+        sub = {"code": tr("會議資料") + "_Ab3dEf6hIj9k\\", "title": tr("會議資料") + "\\"}.get(self.naming.currentData(), "")
+        self.sample.setText(tr("例如：{0}", self.folder.text().strip().rstrip("\\/") + "\\" + sub + "report.zip"))
+        self.wrong = (tr("「常用」的儲存資料夾無效") if not os.path.isabs(self.folder.text().strip()) else
+                      tr("「進階設定 → 解壓縮」的資料夾無效") if fixed and not os.path.isabs(self.x_folder.text().strip()) else "")
+        self.ok.setEnabled(not self.wrong)
+        self.mark()
+        tool = extractor.resolve_tool(self.tool.currentText().strip())
+        if not tool:
+            text = tr("找不到可用的程式，請安裝 <a href=\"{0}\">7-Zip</a> 或 WinRAR 後按「自動尋找」", extractor.DOWNLOAD_7ZIP)
+            tone = "red"
+        elif old := extractor.too_old(*tool):
+            text, tone = tr("WinRAR {0} 有已被利用的安全漏洞，請更新到 7.13 以上，或改用 7-Zip", old), "red"
+        elif tool[1] == extractor.RAR:
+            text, tone = tr("✓ 可以使用：UnRAR（只支援 rar；要解 zip 和 7z 請改選 WinRAR.exe）"), "amber"
+        elif old := extractor.outdated(*tool):
+            text = tr("可以使用，但 7-Zip {0} 有已知的安全漏洞，建議到 <a href=\"{1}\">官方網站</a>更新到 25.01 以上", old, extractor.DOWNLOAD_7ZIP)
+            tone = "amber"
+        else:
+            text, tone = tr("✓ 可以使用：{0}（支援 zip、7z、rar）", tool[1]), "green"
+        self.tool_state.setText(text)
+        self.tool_state.setStyleSheet(f"color:{color(tone)}")
+        self.tool_hint.setText(text if tone != "green" else ""); self.tool_hint.setStyleSheet(self.tool_state.styleSheet())
+        self.tool_hint.setVisible(tone != "green")
+        self.b_seven.need(tone == "red")
+
+    def hide_common(self, hidden):
+        self.common_hidden = hidden
+        self.common.setReadOnly(hidden)
+        self.common.setPlainText("" if hidden else "\n".join(self.secret))
+        self.common.setPlaceholderText(tr("已儲存 {0} 個密碼", len(self.secret)) if hidden else tr("每行一個。該檔案的密碼不對時，會依序嘗試"))
+        self.b_common.setText(tr("顯示與修改"))
+        self.b_common.setVisible(hidden)
+
+    def show_common(self):
+        self.hide_common(False)
+        self.common.setFocus()
+
+    def common_list(self):
+        rows = self.secret if self.common_hidden else self.common.toPlainText().splitlines()
+        return list(dict.fromkeys(x.strip() for x in rows if x.strip()))
+
+    def pick(self, edit):
+        d = QFileDialog.getExistingDirectory(self, tr("選擇資料夾"), edit.text())
+        if d:
+            edit.setText(os.path.normpath(d))
+
+    def pick_tool(self):
+        p, _ = QFileDialog.getOpenFileName(self, tr("選擇 7z.exe 或 WinRAR.exe"), self.tool.currentText(), tr("程式 (*.exe)"))
+        if p:
+            self.tool.setEditText(os.path.normpath(p))
+
+    def search_tool(self):
+        found = extractor.find_tools()
+        self.tool.clear()
+        self.tool.addItems(found)
+        self.tool.setEditText(found[0] if found else "")
+        self.check()
+
+    def save(self):
+        x_folder = self.x_folder.text().strip()
+        for key, value in (
+                ("jobs", self.jobs.value()), ("limit", self.limit.value()), ("retry", self.retry.value()), ("reserve", self.reserve.value()), ("start", self.begin.currentData()),
+                ("start_time", self.begin_at.time().toString("HH:mm")),
+                ("folder", os.path.normpath(self.folder.text().strip())), ("dup", self.dup.currentData()),
+                ("pick", self.pick_files.isChecked()), ("window", self.window.isChecked()),
+                ("w_start", self.w_start.time().toString("HH:mm")), ("w_end", self.w_end.time().toString("HH:mm")),
+                ("watch", self.watch.isChecked()), ("next_pw", self.next_pw.isChecked()),
+                ("save_pw", self.save_pw.isChecked()), ("unzip", self.unzip.isChecked()),
+                ("tool", self.tool.currentText().strip()), ("x_scope", self.scope.currentData()),
+                ("x_where", self.where.currentData()), ("x_folder", os.path.normpath(x_folder) if x_folder else ""),
+                ("x_after", self.after.currentData()), ("x_clash", self.clash.currentData()),
+                ("x_level", self.level.currentData()), ("x_rest", self.rest.currentData()),
+                ("to_tray", self.to_tray.isChecked()), ("resume", self.resume.isChecked()),
+                ("lang", self.lang.currentData()), ("theme", self.look.currentData()), ("group", self.group.isChecked()),
+                ("news", self.news.isChecked()), ("remind", self.remind.isChecked()), ("recheck", self.recheck.isChecked()), ("notify", self.notify.isChecked()), ("off_anyway", self.off_anyway.isChecked()), ("off_action", self.off_action.currentData()),
+                ("naming", self.naming.currentData()), ("clear_done", self.clear_done.isChecked()),
+                ("slow", self.slow.isChecked()), ("battery", self.battery.isChecked()), ("busy_slow", self.busy_slow.isChecked()), ("busy_rate", self.busy_rate.value()),
+                ("busy_unzip", self.busy_unzip.isChecked()), ("auto_join", self.auto_join.isChecked()), ("auto", self.auto.isChecked()), ("metered", self.metered.isChecked()), ("slow_limit", self.slow_limit.value()),
+                ("s_start", self.s_start.time().toString("HH:mm")), ("s_end", self.s_end.time().toString("HH:mm")),
+                ("start_hidden", self.start_hidden.isChecked())):
+            self.settings.setValue(key, value)
+        self.vault.common = self.common_list()
+        self.failed = os.name == "nt" and self.startup.isChecked() != bool(system.startup_command()) and not system.set_startup(self.startup.isChecked())
+
+
+def nice_top(value):
+    """刻度的最大值：不小於 value、一半也好讀的整數。回傳 (位元組, 單位的位元組, 單位)。"""
+    unit, name = next(((u, n) for u, n in ((1024**4, "TB"), (GB, "GB"), (1024**2, "MB")) if value >= u), (1024, "KB"))
+    x, k = value / unit, 1
+    while True:
+        for step in (1, 2, 4, 6, 8):
+            if x <= step * k:
+                return step * k * unit, unit, name
+        k *= 10
+
+
+class DayChart(QWidget):
+    """每天或每月的下載量。只在開啟視窗或切換範圍時計算，滑鼠移上去顯示數字。"""
+    LEFT, TOP, BOTTOM = 64, 10, 26
+
+    def __init__(self, stats, span=30):
+        super().__init__()
+        self.stats = stats
+        self.setMinimumHeight(180)
+        self.setMouseTracking(True)
+        self.show_span(span)
+
+    def show_span(self, span):
+        """span：7、30（天）或 12（個月）。"""
+        self.span, self.hot, today = span, -1, date.today()
+        if span == 12:
+            months = [divmod(today.year * 12 + today.month - 1 - n, 12) for n in reversed(range(12))]
+            self.keys = [f"{y}-{m + 1:02d}" for y, m in months]
+            self.marks = {i: k for i, k in enumerate(self.keys)}
+        else:
+            self.keys = [f"{today - timedelta(days=n)}" for n in reversed(range(span))]
+            self.marks = {i: self.keys[i][5:] for i in range(span - 1, -1, -7 if span > 7 else -1)}
+        if span != 12:
+            self.marks[span - 1] = tr("今天")
+        self.values = [[sum(v[i] for d, v in self.stats.items() if d.startswith(k)) for i in (0, 1)] for k in self.keys]
+        self.total = sum(v[1] for v in self.values)
+        self.update()
+
+    def slot(self):
+        return (self.width() - self.LEFT - 4) / len(self.keys)
+
+    def tip(self, i):
+        n, size = self.values[i]
+        return tr("{0}\n{1} 個檔案，{2}", self.keys[i], n, human(size))
+
+    def mouseMoveEvent(self, e):
+        hot = int((e.position().x() - self.LEFT) // self.slot())
+        hot = hot if 0 <= hot < len(self.keys) else -1
+        if hot != self.hot:
+            self.hot = hot
+            self.update()
+            QToolTip.showText(e.globalPosition().toPoint(), self.tip(hot) if hot >= 0 else "", self)
+
+    def leaveEvent(self, _):
+        self.hot = -1
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        left, top, base, step = self.LEFT, self.TOP, self.height() - self.BOTTOM, self.slot()
+        peak = max(v[1] for v in self.values)
+        full, unit, name = nice_top(peak or GB)
+        for part in (0, .5, 1):                 # 基準線與兩條刻度線
+            y = round(base - part * (base - top)) + .5
+            p.setPen(QColor(color("edge" if not part else "line")))
+            p.drawLine(QPointF(left, y), QPointF(self.width(), y))
+            if peak:
+                p.setPen(QColor(color("gray")))
+                p.drawText(QRectF(0, y - 10, left - 8, 20), Qt.AlignRight | Qt.AlignVCenter, f"{full / unit * part:g} {name}" if part else "0")
+        if not peak:
+            p.setPen(QColor(color("gray")))
+            p.drawText(QRectF(left, top, self.width() - left, base - top), Qt.AlignCenter, tr("這段時間還沒有下載"))
+        last = len(self.keys) - 1
+        for i, text in self.marks.items():
+            p.setPen(QColor(color("text" if i == last else "gray")))
+            x = left + (i + .5) * step
+            w = p.fontMetrics().horizontalAdvance(text) + 2
+            p.drawText(QRectF(min(x - w / 2, self.width() - w), base + 4, w, 20), Qt.AlignCenter, text)
+        p.setPen(Qt.NoPen)
+        wide = min(36.0, step * .68)
+        p.setClipRect(QRectF(0, 0, self.width(), base))                 # 下緣貼齊基準線，只有上緣是圓角
+        for i, (_, size) in enumerate(self.values):
+            if i == self.hot:
+                p.setBrush(QColor(color("hover"))); p.drawRect(QRectF(left + i * step, top, step, base - top))
+            if size:
+                h = max(3.0, size / full * (base - top))
+                p.setBrush(QColor(color("blue" if i == last else "bar")))
+                p.drawRoundedRect(QRectF(left + i * step + (step - wide) / 2, base - h, wide, h + 8), 4, 4)
+
+
+class HistoryDialog(QDialog):
+    """下載過的檔案，可以搜尋；上方顯示統計。"""
+    ROWS = 1000                         # 一次最多顯示幾筆，太多時請使用者縮小範圍
+
+    def __init__(self, parent, engine, tab=1):
+        super().__init__(parent)
+        self.engine = engine
+        self.setWindowTitle(tr("統計與下載紀錄"))
+        self.resize(900, 680)
+        outer = QVBoxLayout(self); outer.setContentsMargins(16, 14, 16, 14)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs)
+        page = QWidget(); box = QVBoxLayout(page); box.setContentsMargins(18, 16, 18, 16); box.setSpacing(12)
+        self.tabs.addTab(page, tr("統計"))
+        self.numbers = []
+
+        def cards(title, items):
+            col = QVBoxLayout(); col.setSpacing(6)
+            col.addWidget(QLabel(title, objectName="section"))
+            line = QHBoxLayout(); line.setSpacing(8)
+            for name, value, note, tip in items:
+                tile = QFrame(objectName="tile"); cell = QVBoxLayout(tile)
+                cell.setContentsMargins(14, 10, 14, 10); cell.setSpacing(1)
+                number = QLabel(value, objectName="number"); tile.setToolTip(tip)
+                cell.addWidget(QLabel(name, objectName="hint")); cell.addWidget(number); cell.addWidget(QLabel(note, objectName="hint"))
+                line.addWidget(tile, 1)
+                self.numbers.append(number)
+            col.addLayout(line)
+            return col
+        row = QHBoxLayout(); row.setSpacing(24)
+        row.addLayout(cards(tr("下載量"), [(name, human(size), tr("{0} 個檔案", n), "") for name, (n, size) in
+                                          zip((tr("今天"), tr("本月"), tr("全部")), engine.totals())]), 3)
+        row.addLayout(cards(tr("速度"), [(name, f"{human(v)}/s" if v else "—", tr("本月"), tr("只計算真正在下載的時間"))
+                                       for name, v in zip((tr("平均速度"), tr("最快速度")), engine.speeds(f"{date.today():%Y-%m}"))]), 2)
+        box.addLayout(row)
+        self.chart = DayChart(engine.stats)
+        self.period = QLabel(objectName="section")
+        row = QHBoxLayout(); row.setSpacing(0); row.addWidget(self.period); row.addStretch()
+        self.spans = {}
+        for span, text in ((7, tr("7 天")), (30, tr("30 天")), (12, tr("12 個月"))):
+            b = self.spans[span] = QPushButton(text, checkable=True, autoExclusive=True, objectName="span")
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _=False, span=span: self.show_span(span))
+            row.addWidget(b)
+        box.addSpacing(4); box.addLayout(row); box.addWidget(self.chart, 1)
+        saved = parent.settings.value("stats_span", 30, int)
+        self.show_span(saved if saved in self.spans else 30)
+
+        page = QWidget(); box = QVBoxLayout(page); box.setContentsMargins(18, 16, 18, 16); box.setSpacing(10)
+        self.tabs.addTab(page, tr("下載紀錄"))
+        self.tabs.setCurrentIndex(tab)
+        self.find = QLineEdit(clearButtonEnabled=True, placeholderText=tr("搜尋檔名、用途、標題、留言，或壓縮檔裡的檔名"))
+        self.which = QComboBox(); self.which.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.which.setMinimumContentsLength(14); self.which.setToolTip(tr("只看某個用途的檔案"))
+        row = QHBoxLayout(); row.addWidget(self.find, 1); row.addWidget(self.which)
+        box.addLayout(row)
+        self.table = t = QTableWidget(0, 4)
+        t.setHorizontalHeaderLabels([tr("檔案名稱"), tr("用途"), tr("大小"), tr("完成時間")])
+        h = t.horizontalHeader(); h.setSectionResizeMode(0, QHeaderView.Stretch); h.setHighlightSections(False)
+        h.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        t.setColumnWidth(1, 210); t.setColumnWidth(2, 90); t.setColumnWidth(3, 145)
+        t.verticalHeader().hide(); t.setShowGrid(False); t.setTabKeyNavigation(False)
+        t.setSelectionBehavior(QTableWidget.SelectRows); t.setEditTriggers(QTableWidget.NoEditTriggers)
+        box.addWidget(t, 1)
+        self.about = QPlainTextEdit(readOnly=True); self.about.setFixedHeight(156)
+        box.addWidget(self.about)
+        self.total = QLabel(objectName="hint")
+        box.addWidget(self.total)
+        self.b_open = QPushButton(tr("開啟位置")); self.b_memo = QPushButton(tr("修改用途…")); self.b_link = QPushButton(tr("複製連結"))
+        self.b_del = QPushButton(tr("刪除選取的紀錄")); self.b_all = QPushButton(tr("全部清除"))
+        close = QPushButton(tr("關閉"))
+        self.b_csv = QPushButton(tr("匯出 CSV…"))
+        row = QHBoxLayout()
+        for b in (self.b_open, self.b_memo, self.b_link):
+            row.addWidget(b)
+        row.addStretch()
+        for b in (self.b_csv, self.b_del, self.b_all):
+            row.addWidget(b)
+        for b in (self.b_open, self.b_memo, self.b_link, self.b_csv, self.b_del, self.b_all, close):
+            b.setAutoDefault(False)
+        box.addLayout(row)
+        self.list_purposes()
+        self.find.textChanged.connect(self.fill); self.which.currentIndexChanged.connect(self.fill)
+        t.itemSelectionChanged.connect(self.state)
+        end = QHBoxLayout(); end.addStretch(); end.addWidget(close); outer.addLayout(end)
+        self.b_csv.clicked.connect(self.export); self.b_memo.clicked.connect(self.edit_purpose)
+        self.b_link.clicked.connect(lambda: QGuiApplication.clipboard().setText("\n".join(self.links(self.chosen()))))
+        self.b_open.clicked.connect(self.show_file); self.b_del.clicked.connect(self.delete); self.b_all.clicked.connect(self.clear)
+        t.doubleClicked.connect(lambda ix: self.edit_purpose() if ix.column() == 1 else self.show_file())
+        close.clicked.connect(self.accept)
+        self.fill()
+
+    def show_span(self, span):
+        self.parent().settings.setValue("stats_span", span)
+        self.spans[span].setChecked(True)
+        self.chart.show_span(span)
+        self.period.setText((tr("最近 12 個月") if span == 12 else tr("最近 {0} 天", span)) + tr("，共 {0}", human(self.chart.total)))
+
+    def list_purposes(self):
+        """「只看某個用途」的選單；盡量保持目前的選擇。"""
+        now = self.which.currentData()
+        self.which.blockSignals(True)
+        self.which.clear(); self.which.addItem(tr("全部用途"), None)
+        for x in sorted({str(v[4]) for v in self.engine.history.values() if len(v) > 4 and v[4]}, key=str.lower):
+            self.which.addItem(x, x)
+        self.which.addItem(tr("（沒有寫用途）"), "")
+        self.which.setCurrentIndex(max(0, self.which.findData(now)) if now is not None else 0)
+        self.which.blockSignals(False)
+
+    def words(self):
+        return self.find.text().lower().split()
+
+    def fill(self, *_):
+        words, which = self.words(), self.which.currentData()
+        rows = []
+        for k, v in self.engine.history.items():
+            v = full_row(v)
+            hay = " ".join((str(v[0]), str(v[4]), str(v[5].get("title", "")), str(v[5].get("message", "")), *map(str, v[5].get("files", ())))).lower()
+            if all(w in hay for w in words) and (which is None or v[4] == which):
+                rows.append((k, v))
+        rows.sort(key=lambda kv: kv[1][2], reverse=True)
+        self.keys = [k for k, _ in rows[:self.ROWS]]
+        self.table.setRowCount(len(self.keys))
+        for i, (_, (name, size, when, _, memo, _)) in enumerate(rows[:self.ROWS]):
+            for c, text in enumerate((str(name), str(memo), human(size), f"{datetime.fromtimestamp(when):%Y-%m-%d %H:%M}")):
+                self.table.setItem(i, c, QTableWidgetItem(text))
+        text = tr("共 {0} 個檔案，{1}", len(rows), human(sum(v[1] for _, v in rows)))
+        self.total.setText(text + (tr("，只顯示最近 {0} 個", self.ROWS) if len(rows) > self.ROWS else ""))
+        self.b_all.setEnabled(bool(self.engine.history)); self.b_csv.setEnabled(bool(rows))
+        self.found = rows
+        self.state()
+
+    @staticmethod
+    def links(keys):
+        """原始連結，不重複。從別台電腦複製過來的紀錄可能沒有。"""
+        return list(dict.fromkeys(x for k in keys if ":" in k and LINK.fullmatch(x := "https://transfer.it/t/" + k.split(":")[0])))
+
+    def describe(self, key):
+        """選取的檔案的詳細內容。搜尋到壓縮檔裡的檔名時，符合的排在最前面。"""
+        *_, path, memo, more = full_row(self.engine.history[key])
+        files, words = [str(x) for x in more.get("files", ())], self.words()
+        files.sort(key=lambda x: not (words and any(w in x.lower() for w in words)))
+        rows = [(tr("用途：{0}", memo), memo), (tr("標題：{0}", more.get("title")), more.get("title")), (tr("寄件人留言：{0}", more.get("message")), more.get("message")),
+                (tr("位置：{0}", path), path), *((tr("連結：{0}", x), x) for x in self.links([key])),
+                (tr("壓縮檔裡有 {0} 個檔案：", more.get("count", len(files))) + "\n" + "\n".join("  " + x for x in files), files)]
+        return "\n".join(text for text, value in rows if value)
+
+    def edit_purpose(self):
+        if keys := self.chosen():
+            rows = [full_row(self.engine.history[k]) for k in keys]
+            text = ask_purpose(self, tr("{0}\n用途（清空就會移除）：", rows[0][0] if len(rows) == 1 else tr("套用到選取的 {0} 個檔案", len(rows))),
+                               str(rows[0][4]), self.engine.purposes())
+            if text is not None:
+                self.engine.set_purpose(keys, text)
+                self.list_purposes(); self.fill()
+                for r, k in enumerate(self.keys):       # 維持原本的選取
+                    if k in keys:
+                        self.table.selectionModel().select(self.table.model().index(r, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows)
+
+    def export(self):
+        """匯出目前搜尋到的所有紀錄，不受畫面最多顯示幾筆的限制。"""
+        ask = QMessageBox(QMessageBox.Question, tr("匯出 CSV"), tr("要匯出 {0} 筆紀錄嗎？", len(self.found)), parent=self)
+        also = QCheckBox(tr("包含原始連結（拿到檔案的人都能下載）"))
+        ask.setCheckBox(also)
+        go = ask.addButton(tr("匯出…"), QMessageBox.AcceptRole); cancel = ask.addButton(tr("取消"), QMessageBox.RejectRole)
+        ask.setDefaultButton(go); ask.setEscapeButton(cancel)
+        ask.exec()
+        if ask.clickedButton() is go:
+            self.write_csv(also.isChecked())
+
+    def write_csv(self, links=False):
+        out = io.StringIO()
+        w = csv.writer(out, lineterminator="\n")
+        w.writerow([tr("檔案名稱"), tr("用途"), tr("大小（MB）"), tr("完成時間"), tr("位置"), tr("標題"), tr("寄件人留言"), tr("壓縮檔內容"), *([tr("連結")] if links else [])])
+        for key, (name, size, when, path, memo, more) in self.found:
+            w.writerow([csv_cell(str(name)), csv_cell(str(memo)), round(size / 1024**2, 2), f"{datetime.fromtimestamp(when):%Y-%m-%d %H:%M}", csv_cell(str(path)),
+                        csv_cell(str(more.get("title", ""))), csv_cell(str(more.get("message", ""))), csv_cell("\n".join(map(str, more.get("files", ())))[:30000]),
+                        *(["".join(self.links([key]))] if links else [])])
+        self.parent().save_text(tr("下載紀錄") + f"_{date.today()}.csv", tr("CSV 檔 (*.csv)"), out.getvalue(), self)
+
+    def chosen(self):
+        return [self.keys[r] for r in sorted({i.row() for i in self.table.selectedIndexes()})]
+
+    def state(self):
+        keys = self.chosen()
+        n = len(keys)
+        self.b_open.setEnabled(n == 1); self.b_del.setEnabled(n > 0); self.b_memo.setEnabled(n > 0); self.b_link.setEnabled(bool(self.links(keys)))
+        self.about.setPlainText(self.describe(keys[0]) if n == 1 else "")
+        self.about.setPlaceholderText(tr("選一個檔案，這裡會顯示標題、留言、連結和壓縮檔內容"))
+
+    def show_file(self):
+        if len(keys := self.chosen()) != 1:
+            return
+        row = self.engine.history[keys[0]]
+        if len(row) < 4 or not reveal(row[3]):      # 舊版的紀錄沒有存位置
+            QMessageBox.information(self, tr("下載紀錄"), tr("找不到這個檔案的位置，可能已經移動或刪除。"))
+
+    def delete(self):
+        for k in self.chosen():
+            self.engine.history.pop(k, None)
+        self.engine.save_history()
+        self.list_purposes(); self.fill()
+
+    def clear(self):
+        q = tr("要清除全部紀錄嗎？檔案不會刪除，但之後不會再提醒你下載過。\n統計數字會保留。")
+        if QMessageBox.question(self, tr("下載紀錄"), q) == QMessageBox.Yes:
+            self.engine.history.clear()
+            self.engine.unread.discard("history")       # 要求全部清除，不用再補讀原本的
+            self.engine.save_history()
+            self.list_purposes(); self.fill()
+
+
+class HelpDialog(QDialog):
+    """使用說明。非強制視窗：可以照著說明操作主視窗。圖上不含文字，中英文和深淺色共用同一張。"""
+    STEPS = (95, 393, 680, 960)         # 圖裡四個圖示的中心位置
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle(tr("使用說明"))
+        box = QVBoxLayout(self); box.setContentsMargins(26, 20, 26, 18); box.setSpacing(12)
+        box.addWidget(QLabel(tr("複製連結，其他交給 {0}", NAME), objectName="emptyTitle"))
+        pic = QPixmap(str(Path(__file__).with_name("help.png")))
+        if not pic.isNull():
+            pic.setDevicePixelRatio(2)          # 以一半大小顯示，放大螢幕比例時仍然清楚
+            flow = QWidget(); flow.setFixedSize(560, pic.height() // 2 + 28)
+            left = (flow.width() - pic.width() // 2) // 2
+            image = QLabel(flow); image.setPixmap(pic); image.setGeometry(left, 0, pic.width() // 2, pic.height() // 2)
+            for x, name in zip(self.STEPS, (tr("複製連結"), tr("複製密碼"), tr("自動下載"), tr("完成"))):
+                step = QLabel(name, flow, objectName="section", alignment=Qt.AlignCenter)
+                step.setGeometry(left + x // 2 - 70, pic.height() // 2 + 2, 140, 26)
+            box.addWidget(flow, 0, Qt.AlignHCenter)
+        text = QLabel(tr("1. 在瀏覽器複製 transfer.it 連結，視窗會自動跳出。\n2. 壓縮檔有密碼的話，2 分鐘內接著複製密碼，會自動填入。\n3. 按「加入下載」，之後會自動下載、檢查並解壓縮。\n\n想更省事，在「新增下載」視窗勾選「以後直接下載」，複製後倒數 {0} 秒就開始。\n檔案失敗時，按狀態旁的「重試」或「輸入密碼」。", AUTO_WAIT), wordWrap=True)
+        text.setFixedWidth(560)
+        box.addWidget(text)
+        guide = QPushButton(tr("疑難排解")); guide.setAutoDefault(False); guide.clicked.connect(parent.show_guide)
+        ok = QPushButton(tr("知道了"), default=True); ok.clicked.connect(self.accept)
+        row = QHBoxLayout(); row.addWidget(guide); row.addStretch(); row.addWidget(ok)
+        box.addLayout(row)
+        box.setSizeConstraint(QVBoxLayout.SetFixedSize)
+
+
+class GuideDialog(QDialog):
+    """疑難排解指南。非強制視窗：可以一邊看，一邊操作主視窗。內容讀自 TROUBLESHOOTING.md。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle(tr("疑難排解"))
+        self.setWindowFlag(Qt.WindowMinMaxButtonsHint)
+        self.resize(860, 620)
+        self.toc = QListWidget(textElideMode=Qt.ElideRight, horizontalScrollBarPolicy=Qt.ScrollBarAlwaysOff)
+        self.text = QTextBrowser(openLinks=False)
+        self.text.document().setDocumentMargin(16)
+        split = QSplitter(childrenCollapsible=False)
+        split.addWidget(self.toc); split.addWidget(self.text)
+        split.setStretchFactor(1, 1); split.setSizes([240, 620])
+        box = QVBoxLayout(self); box.setContentsMargins(12, 12, 12, 12)
+        box.addWidget(split)
+        self.toc.currentRowChanged.connect(self.jump)
+        self.text.anchorClicked.connect(self.follow)
+        self.load("TROUBLESHOOTING.en.md" if lang.now == "en" else "TROUBLESHOOTING.md")
+
+    def load(self, name):
+        try:
+            text = Path(__file__).with_name(name).read_text(encoding="utf-8")
+        except OSError as e:
+            log.error("load guide", e)
+            text = tr("找不到指南的檔案，請重新安裝 {0}。", NAME)
+        self.text.setMarkdown(text)
+        self.heads, self.toc_rows = [], []
+        block = self.text.document().begin()
+        while block.isValid():
+            level = block.blockFormat().headingLevel()
+            if level > 1:                       # 標題前面多留一點空白，比較好讀
+                f = block.blockFormat(); f.setTopMargin(28 if level == 2 else 18); f.setBottomMargin(6)
+                QTextCursor(block).setBlockFormat(f)
+            if level == 2:
+                self.heads.append(block)
+                self.toc_rows.append(block.text())
+            block = block.next()
+        self.toc.blockSignals(True)
+        self.toc.clear(); self.toc.addItems(self.toc_rows)
+        self.toc.blockSignals(False)
+
+    def jump(self, row):
+        if 0 <= row < len(self.heads):
+            top = self.text.document().documentLayout().blockBoundingRect(self.heads[row]).top()
+            self.text.verticalScrollBar().setValue(int(top) - 10)
+
+    def follow(self, url):
+        name = url.toString()
+        if name in ("TROUBLESHOOTING.md", "TROUBLESHOOTING.en.md"):     # 切換中文與英文
+            self.load(name)
+        elif url.scheme() == "https":
+            QDesktopServices.openUrl(url)
+
+
+class Welcome(QDialog):
+    """第一次使用時的設定；關閉視窗就使用預設值。"""
+
+    def __init__(self, settings):
+        super().__init__()
+        self.settings = settings
+        self.setWindowTitle(tr("歡迎使用 {0}", NAME))
+        self.setWindowIcon(icon("app"))
+        self.setMinimumWidth(600)
+        box = QVBoxLayout(self); box.setContentsMargins(24, 20, 24, 18); box.setSpacing(12)
+        box.addWidget(QLabel(tr("開始前先確認三件事"), objectName="emptyTitle"))
+        box.addWidget(QLabel(tr("1. 檔案要存到哪裡？"), objectName="section"))
+        self.folder = QLineEdit(settings.value("folder", default_folder()))
+        pick = QPushButton(tr("瀏覽…")); pick.setAutoDefault(False); pick.clicked.connect(self.pick)
+        box.addWidget(row_of(self.folder, pick, stretch=self.folder))
+        self.space = QLabel(objectName="hint")
+        box.addWidget(self.space)
+        box.addWidget(QLabel(tr("2. 自動解壓縮需要 7-Zip 或 WinRAR"), objectName="section"))
+        self.tool = QLabel(wordWrap=True, openExternalLinks=True)
+        again = QPushButton(tr("重新檢查")); again.setAutoDefault(False); again.clicked.connect(self.check)
+        self.b_seven = SevenButton(self.check)
+        box.addWidget(row_of(self.tool, self.b_seven, again, stretch=self.tool))
+        box.addWidget(QLabel(tr("3. 複製 transfer.it 連結後要怎麼做？"), objectName="section"))
+        self.confirm = QRadioButton(tr("先讓我確認（建議）：跳出視窗，可以改資料夾和密碼"))
+        self.direct = QRadioButton(tr("直接下載：螢幕中間倒數 {0} 秒就開始，可以取消", AUTO_WAIT))
+        (self.direct if settings.value("auto", False, bool) else self.confirm).setChecked(True)
+        box.addWidget(self.confirm); box.addWidget(self.direct)
+        box.addSpacing(6)
+        how = QLabel(tr("這些設定之後都能在「選項」修改。"),
+                     objectName="hint", wordWrap=True)
+        box.addWidget(how)
+        self.ok = QPushButton(tr("開始使用"), default=True)
+        self.ok.clicked.connect(self.accept)
+        row = QHBoxLayout(); row.addStretch(); row.addWidget(self.ok)
+        box.addLayout(row)
+        self.folder.textChanged.connect(self.check)
+        self.check()
+
+    def pick(self):
+        d = QFileDialog.getExistingDirectory(self, tr("選擇儲存資料夾"), self.folder.text())
+        if d:
+            self.folder.setText(os.path.normpath(d))
+
+    def check(self, *_):
+        folder = self.folder.text().strip()
+        free = free_space(folder) if folder and os.path.isabs(folder) else None
+        self.space.setText(tr("磁碟可用空間 {0}", human(free)) if free is not None else tr("請選擇有效的資料夾"))
+        self.ok.setEnabled(free is not None)
+        path = extractor.find_tool()
+        tool = extractor.resolve_tool(path) if path else None
+        if tool and (old := extractor.too_old(*tool)):
+            text, tone = tr("WinRAR {0} 有已被利用的安全漏洞，請更新到 7.13 以上，或改用 7-Zip", old), "red"
+        elif tool and (old := extractor.outdated(*tool)):
+            text, tone = tr("可以使用，但 7-Zip {0} 有已知的安全漏洞，建議到 <a href=\"{1}\">官方網站</a>更新到 25.01 以上", old, extractor.DOWNLOAD_7ZIP), "amber"
+        elif tool:
+            text, tone = tr("✓ 已找到 {0}", tool[1]), "green"
+        else:
+            text, tone = tr("沒有找到。可以安裝 <a href=\"{0}\">7-Zip</a>（免費）後按「重新檢查」，或略過，之後再安裝", extractor.DOWNLOAD_7ZIP), "amber"
+        self.b_seven.need(not tool or bool(extractor.too_old(*tool)))
+        self.tool.setText(text)
+        self.tool.setStyleSheet(f"color:{color(tone)}")
+
+    def accept(self):
+        self.settings.setValue("folder", os.path.normpath(self.folder.text().strip()))
+        self.settings.setValue("auto", self.direct.isChecked())
+        super().accept()
+
+
+class MainWindow(QMainWindow):
+    news = Signal(str, bool)            # (新版本或空字串、「error」, 是否由使用者按的)
+    FILTERS = [("未完成", None, "list"), (RUN, RUN, "play"), (WAIT, WAIT, "clock"),
+               (PAUSE, PAUSE, "pause"), (DONE, DONE, "check"), (FAIL, FAIL, "fail"), (X_FAIL, X_FAIL, "zipfail")]
+
+    def __init__(self, engine, settings, vault=None):
+        super().__init__()
+        self.vault = vault or Vault()
+        engine.passwords_for = self.passwords_for
+        self.adder = self.guide = None
+        self.how = None                 # 使用說明視窗
+        self.quick, self.quick_until = "", 0.0      # 右下角選單的「暫停 1 小時」（paused）或「限速」（slow）
+        self.busy_now = False                       # 有人在用電腦，而且開了相關選項
+        self.battery_ok = False                     # 使用者選了「仍要下載」，到插上電源為止都有效
+        self.metered_told = False
+        self.network = None
+        if QNetworkInformation.loadBackendByFeatures(QNetworkInformation.Feature.Metered):
+            self.network = QNetworkInformation.instance()
+        self.scanning = False           # 有一批連結正在讀取，或正在確認要不要加入
+        self.analyzing = False          # 還在讀取
+        self.queue = []                 # 等著讀取的其他批
+        self.items, self.auto, self.start_at = {}, False, None
+        self.why_ask = ""               # 開啟了直接下載，這次卻先打開視窗的原因
+        self.toast = Toast()
+        self.toast.go.connect(self.auto_go); self.toast.edit.connect(self.open_adder); self.toast.cancel.connect(self.auto_cancel)
+        self.toast.ask.connect(self.auto_off)
+        seven.done.connect(self.on_seven)
+        self.vault.on_fail = self.password_not_saved
+        engine.on_save_fail = self.history_not_saved
+        self.queue = [self.revive_batch(b) for b in self.vault.batches]     # 上次結束時還沒讀完的，照各自的設定繼續
+        QTimer(self, singleShot=True, interval=0, timeout=self.next_batch).start()
+        self.warned_history = False
+        self.warned_save = False
+        self.unlocking = {}             # {連結: 清單上等待密碼的項目}
+        self.quitting = False           # True 時關閉視窗就是真的結束
+        self.on_quit = lambda: None
+        self.power_off = system.run
+        self.engine = engine
+        self.settings = settings
+        self.narrow, self.wide = False, {}
+        self.asking = False
+        self.purpose = self.draft = ""  # 這次加入時填的用途，以及全部設定（見 AddDialog.details）
+        self.asked = set()              # 已問過要不要合併的分割檔
+        self.shown = None
+        self.setWindowTitle(app_title())
+        self.setWindowIcon(icon("app"))
+        self.resize(1160, 700)
+        self.setMinimumSize(860, 480)
+        self.setAcceptDrops(True)
+        self._actions()
+        self._toolbar()
+        self._body()
+        self._status()
+        engine.analyzed.connect(self.on_analyzed)
+        engine.links_checked.connect(self.on_links_checked)
+        engine.site_changed.connect(self.on_site_changed)
+        self.news.connect(self.on_news)
+        self.asking_news = False
+        self.taskbar = Taskbar()
+        self.quiet = False              # 這次檢查連結是程式自己做的，只在失效時通知
+        self.next_check = time.time() + 300
+        self.next_remind = self.next_disk = self.next_bar = 0
+        self.saved_quota = 0.0
+        self.removed, self.undo_until = [], 0
+        self.seen_done, self.cleared = {}, 0       # 自動移除：{任務: 完成的時間}，與這一輪已移除幾個
+        self.batch = set()              # 這一輪下載的任務，用來算整體進度
+        QGuiApplication.styleHints().colorSchemeChanged.connect(self.on_scheme)
+        self.changed_box = None
+        self.known_box, self.known_last = None, ([], 0.0)     # 「已經在清單裡」的提示窗，與上次提示的連結和時間
+        engine.changed.connect(self.refresh)
+        self.tray = None
+        self.notice_act = None
+        self.was_active = False
+        self.round_at = int(time.time())        # 這一輪從什麼時候開始，完成通知用
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(self.windowIcon(), self, toolTip=app_title())
+            self.tray.activated.connect(
+                lambda why: self.to_front() if why != QSystemTrayIcon.Context else None)
+            self.tray_menu = m = QMenu()
+            m.addAction(tr("開啟視窗"), self.to_front); m.addAction(self.a_add); m.addSeparator()
+            m.addAction(tr("全部開始"), lambda: self.engine.start([t for t in self.engine.tasks if not t.start_at]))
+            m.addAction(tr("全部暫停"), lambda: self.engine.pause(list(self.engine.tasks)))
+            m.addSeparator()
+            m.addAction(tr("暫停 1 小時"), lambda: self.for_a_while("paused"))
+            m.addAction(tr("限速 5 MB/s，1 小時"), lambda: self.for_a_while("slow"))
+            m.addAction(self.a_normal); m.addSeparator()
+            m.addAction(self.a_off); m.addSeparator(); m.addAction(tr("結束程式"), self.quit)
+            self.tray.setContextMenu(m)
+            self.tray.messageClicked.connect(self.on_notice_click)
+            self.tray.show()
+        QGuiApplication.clipboard().dataChanged.connect(self.on_clipboard)
+        closed = self.settings.value("closed", []) or []
+        self.model.closed = {closed} if isinstance(closed, str) else set(closed)
+        until = self.settings.value("quota_until", 0.0, float)
+        if time.time() < until < time.time() + DAY:     # 上次關閉時還在等額度，繼續等完
+            engine.quota_until, engine.hold_busy = until, False
+        if not self.settings.value("naming_title", False, bool):    # 預設改為「只用標題」；之後使用者改選的會保留
+            self.settings.setValue("naming_title", True)
+            if self.settings.value("naming") == "code":
+                self.settings.setValue("naming", "title")
+        self.apply_options()
+        self.on_second()                    # 先判斷下載時段，再決定要不要開始
+        if self.settings.value("resume", False, bool):     # 自己暫停的和定時的不算
+            engine.start([t for t in engine.tasks if t.state == PAUSE and not t.held and not t.start_at])
+        self.timer = QTimer(self, interval=1000, timeout=self.on_second)
+        self.timer.start()
+        if geo := self.settings.value("geometry"):
+            self.restoreGeometry(geo)
+        self.load_layout()
+        self.refresh()
+        self.view.setFocus()
+        QTimer.singleShot(500, self.tell_problems)
+
+    # ---------- 建立畫面 ----------
+    def _actions(self):
+        def act(text, ico, slot, key=None, tip=None):
+            a = QAction(icon(ico) if ico else QIcon(), text, self)
+            a.setProperty("ico", ico)
+            a.triggered.connect(lambda: slot())
+            if key:
+                a.setShortcut(QKeySequence(key))
+            a.setToolTip((tip or text) + (tr("（{0}）", key) if key else ""))
+            self.addAction(a)
+            return a
+        self.a_add = act(tr("新增"), "add", self.add, "Ctrl+N", tr("新增下載"))
+        self.a_paste = act(tr("貼上連結"), None, self.paste, "Ctrl+V")
+        self.a_start = act(tr("開始"), "play", lambda: self.engine.start(self.selected() or [t for t in self.engine.tasks if not t.start_at]), "F5", tr("開始選取的任務；沒選就全部開始（不含定時的任務）"))
+        self.a_pause = act(tr("暫停"), "pause", lambda: self.engine.pause(self.targets()), "F6", tr("暫停選取的任務，沒選就全部暫停"))
+        self.a_del = act(tr("移除"), "remove", self.remove, "Delete", tr("從清單移除，不會刪除檔案"))
+        self.a_up = act(tr("上移"), "up", lambda: self.move(-1), "Alt+Up", tr("提高優先順序"))
+        self.a_down = act(tr("下移"), "down", lambda: self.move(1), "Alt+Down", tr("降低優先順序"))
+        self.a_top = act(tr("移到最前面"), None, lambda: self.move_end(True), "Alt+Home", tr("有空位時最先下載。同一組的檔案會一起移動"))
+        self.a_bottom = act(tr("移到最後面"), None, lambda: self.move_end(False), "Alt+End", tr("其他檔案都下載完才輪到。同一組的檔案會一起移動"))
+        self.a_run = act(tr("開啟檔案"), None, self.open_file)
+        self.a_erase = act(tr("移除並刪除檔案…"), None, self.erase, "Shift+Delete", tr("從清單移除，檔案移到資源回收筒"))
+        self.a_find = act(tr("搜尋…"), None, self.begin_find, "Ctrl+F")
+        self.a_sort = act(tr("依到期日排序"), None, self.sort, None, tr("把最先到期的排到最前面"))
+        self.a_open = act(tr("資料夾"), "folder", self.open_folder, "Ctrl+O", tr("開啟儲存資料夾"))
+        self.a_opt = act(tr("選項"), "gear", self.options, "Ctrl+P", tr("設定同時下載數、速度上限等"))
+        self.a_off = QAction(icon("power", "red"), "", self, checkable=True)      # 文字由 apply_options 依設定填入
+        self.a_off.triggered.connect(self.off_clicked)
+        self.a_quit = act(tr("結束"), "exit", self.quit, "Ctrl+Q", tr("結束程式。按視窗右上角的 X 只會縮到右下角"))
+        self.a_quit.setProperty("tint", "red"); self.a_quit.setIcon(icon("exit", "red"))
+        self.a_exp = act(tr("修改到期日…"), None, self.edit_expiry)
+        self.a_memo = act(tr("用途…"), None, self.edit_memo, None, tr("加上容易辨認的說明，例如「客戶 A 的影片」"))
+        self.a_key = act(tr("下載密碼…"), None, self.enter_password)
+        self.a_unzip = act(tr("立即解壓縮"), None, self.unzip_now)
+        self.a_unzip_pw = act(tr("解壓縮密碼…"), None, self.unzip_password)
+        self.a_copy = act(tr("複製連結"), None, self.copy_link)
+        self.a_clear = act(tr("清除已完成"), None, lambda: self.take_off(self.finished()))
+        self.a_undo = act(tr("復原移除"), None, self.undo, "Ctrl+Z", tr("把剛才移除的任務放回清單"))
+        self.a_normal = act(tr("恢復正常下載"), None, lambda: self.for_a_while(""))
+        self.a_normal.setEnabled(False)
+        self.a_history = act(tr("下載紀錄"), None, self.show_history, "Ctrl+H")
+        self.a_stats = act(tr("統計"), "stats", lambda: self.show_history(0), None, tr("今天、本月和全部的下載量，以及每天、每月的長條圖"))
+        self.a_unplan = act(tr("取消定時開始"), None, self.cancel_schedule)
+        self.a_check = act(tr("檢查連結狀態"), None, self.check_links)
+        self.a_stop_x = act(tr("停止解壓縮"), None, self.engine.stop_extract)
+        m = self.menuBar().addMenu(tr("任務(&T)"))
+        m.addActions([self.a_add, self.a_paste]); m.addSeparator()
+        m.addActions([self.a_start, self.a_pause, self.a_unplan, self.a_del, self.a_erase, self.a_undo, self.a_clear]); m.addSeparator()
+        m.addActions([self.a_key, self.a_unzip_pw, self.a_check]); m.addSeparator()
+        m.addActions([self.a_open, self.a_find, self.a_history]); m.addSeparator()
+        m.addAction(tr("從文字檔匯入連結…"), self.import_links)
+        self.a_export = m.addAction(tr("匯出連結…"), self.export_links); m.addSeparator()
+        m.addAction(tr("結束程式"), self.quit)
+        m = self.menuBar().addMenu(tr("順序(&Q)"))
+        m.addActions([self.a_top, self.a_up, self.a_down, self.a_bottom]); m.addSeparator()
+        m.addAction(self.a_sort)
+        m = self.menuBar().addMenu(tr("工具(&O)"))
+        m.addActions([self.a_off, self.a_stats, self.a_opt]); m.addSeparator()
+        self.bar_menu = m.addMenu(tr("工具列按鈕"))
+        m.addAction(tr("開啟設定檔位置"), self.show_settings)
+        m.addAction(tr("恢復預設視窗大小"), self.default_sizes)
+        m = self.menuBar().addMenu(tr("說明(&H)"))
+        m.addAction(tr("使用說明"), self.help); m.addAction(tr("疑難排解"), self.show_guide)
+        m.addAction(tr("複製診斷資訊"), self.copy_diagnostics)
+        m.addAction(tr("開啟紀錄檔位置"), self.show_log_file)
+        if updates.REPO:
+            m.addAction(tr("檢查新版本"), lambda: self.check_news(True))
+            m.addAction(tr("回報問題"), lambda: QDesktopServices.openUrl(QUrl(updates.WEB + "/issues")))
+        m.addAction(tr("關於"), self.about)
+
+    def _toolbar(self):
+        bar = QToolBar(tr("工具列"), movable=False)
+        bar.setIconSize(QSize(22, 22))
+        bar.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        bar.setContextMenuPolicy(Qt.CustomContextMenu)
+        bar.customContextMenuRequested.connect(lambda pos: self.bar_menu.popup(bar.mapToGlobal(pos)))
+        self.addToolBar(bar)
+        bar.addAction(self.a_add); bar.addSeparator()
+        bar.addActions([self.a_start, self.a_pause, self.a_up, self.a_down, self.a_del]); bar.addSeparator()
+        bar.addActions([self.a_open, self.a_off, self.a_stats, self.a_opt]); bar.addSeparator()
+        bar.addAction(self.a_quit)
+        gap = QWidget(); gl = QHBoxLayout(gap); gl.setContentsMargins(0, 0, 0, 0); gl.addStretch()
+        bar.addWidget(gap)
+        bar.addWidget(QLabel(tr("同時下載 ")))
+        self.jobs = QSpinBox(minimum=1, maximum=20, value=self.settings.value("jobs", 3, int), suffix=tr(" 個"))
+        self.jobs.setFixedWidth(74); self.jobs.setFocusPolicy(Qt.ClickFocus)
+        self.jobs.valueChanged.connect(lambda n: (self.settings.setValue("jobs", n), self.engine.set_jobs(n)))
+        bar.addWidget(self.jobs)
+        pad = QWidget(); pad.setFixedWidth(12); bar.addWidget(pad)
+        self.graph = SpeedGraph()
+        self.a_graph = bar.addWidget(self.graph)
+        self.bar = bar
+        # 預設只放最常用的；用過舊版的人保留上移、下移和統計
+        if not self.settings.contains("toolbar"):
+            self.settings.setValue("toolbar", "up,down,stats" if self.settings.contains("geometry") else "none")
+        shown = str(self.settings.value("toolbar")).split(",")
+        self.extras = {}                # {名稱: (選單上的勾選項目, 動作, 放在誰前面)}
+        for key, a, before in (("up", self.a_up, self.a_del), ("down", self.a_down, self.a_del), ("folder", self.a_open, self.a_opt),
+                               ("off", self.a_off, self.a_opt), ("stats", self.a_stats, self.a_opt)):
+            c = self.bar_menu.addAction(a.text()); c.setCheckable(True); c.setChecked(key in shown)
+            c.triggered.connect(self.pick_buttons)
+            self.extras[key] = c, a, before
+        self.a_off.toggled.connect(lambda _: (self.fill_bar(), self.fit_bar()))
+        self.fill_bar()
+
+    def fill_bar(self):
+        """依勾選顯示工具列的按鈕。沒顯示的功能仍可以用選單和快速鍵。
+        「完成後關機」開啟時一定會顯示，才不會忘記電腦等一下要關機。"""
+        for c, a, before in self.extras.values():
+            self.bar.removeAction(a)
+            if c.isChecked() or a is self.a_off and a.isChecked():
+                self.bar.insertAction(before, a)
+
+    def pick_buttons(self):
+        self.settings.setValue("toolbar", ",".join(k for k, (c, *_) in self.extras.items() if c.isChecked()) or "none")
+        self.fill_bar()
+        self.fit_bar()
+
+    def _body(self):
+        self.tree = QTreeWidget(headerHidden=True, rootIsDecorated=False, columnCount=2)
+        side = self.tree.header()
+        side.setStretchLastSection(False); side.setMinimumSectionSize(20)
+        side.setSectionResizeMode(0, QHeaderView.Stretch); side.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tree.setIconSize(QSize(18, 18))
+        for _, state, ico in self.FILTERS:
+            it = QTreeWidgetItem([""])
+            it.setSizeHint(0, QSize(0, 32))
+            it.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
+            self.tree.addTopLevelItem(it)
+        self.model = TaskModel(self.engine)
+        self.view = v = TaskView()
+        v.setModel(self.model)
+        v.setIconSize(QSize(18, 18))
+        v.dropped.connect(self.drop_rows)
+        v.linked.connect(lambda text: QTimer.singleShot(0, lambda: self.add(text)))
+        v.setItemDelegate(CellDelegate(v))
+        v.setItemDelegateForColumn(2, ProgressDelegate(v))
+        status = StatusDelegate(v); status.clicked.connect(self.on_remedy)
+        v.setItemDelegateForColumn(6, status)
+        v.setSelectionBehavior(QTableView.SelectRows)
+        v.setShowGrid(False); v.setWordWrap(False)
+        v.setTabKeyNavigation(False)
+        v.verticalHeader().hide(); v.verticalHeader().setDefaultSectionSize(36)
+        v.setContextMenuPolicy(Qt.CustomContextMenu)
+        v.customContextMenuRequested.connect(self.menu)
+        v.doubleClicked.connect(self.on_double)
+        h = v.horizontalHeader()
+        h.setHighlightSections(False); h.setMinimumSectionSize(60)
+        h.setSectionResizeMode(0, QHeaderView.Stretch)
+        for c, w in ((1, 84), (2, 136), (3, 88), (4, 86), (5, 160), (6, 186)):
+            v.setColumnWidth(c, w)
+        v.selectionModel().selectionChanged.connect(lambda *_: self.refresh())
+        self.tree.setCurrentItem(self.tree.topLevelItem(0))
+        self.tree.currentItemChanged.connect(
+            lambda it, _: (self.model.set_state(self.FILTERS[self.tree.indexOfTopLevelItem(it)][1]), self.refresh()))
+
+        empty = QWidget(objectName="empty")
+        empty.setAttribute(Qt.WA_StyledBackground)
+        e = QVBoxLayout(empty); e.addStretch()
+        self.e_title = QLabel(objectName="emptyTitle", alignment=Qt.AlignCenter); e.addWidget(self.e_title)
+        self.e_hint = QLabel(objectName="hint", alignment=Qt.AlignCenter); e.addWidget(self.e_hint)
+        b = QPushButton(tr("新增下載"), default=True); b.clicked.connect(self.add); b.setMinimumWidth(140)
+        e.addSpacing(10); e.addWidget(b, 0, Qt.AlignCenter); e.addStretch()
+        self.stack = QStackedWidget(); self.stack.addWidget(empty); self.stack.addWidget(v)
+
+        self.log = QTableWidget(0, 2)
+        self.log.setHorizontalHeaderLabels([tr("時間"), tr("訊息")])
+        self.log.horizontalHeader().setStretchLastSection(True)
+        self.log.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.log.setColumnWidth(0, 100)
+        self.log.verticalHeader().hide(); self.log.verticalHeader().setDefaultSectionSize(26)
+        self.log.setShowGrid(False); self.log.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.log.setSelectionBehavior(QTableWidget.SelectRows); self.log.setTabKeyNavigation(False)
+        self.log.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.log.customContextMenuRequested.connect(self.log_menu)
+        a = QAction(self.log); a.setShortcut(QKeySequence.Copy); a.setShortcutContext(Qt.WidgetShortcut)
+        a.triggered.connect(self.copy_log); self.log.addAction(a)
+
+        right = QSplitter(Qt.Vertical, childrenCollapsible=False)
+        self.find = QLineEdit(clearButtonEnabled=True, placeholderText=tr("搜尋檔名、標題、用途或連結，按 Esc 結束"))
+        self.find.textChanged.connect(lambda text: (self.model.search(text), self.refresh()))
+        for key, slot in ((Qt.Key_Escape, self.end_find), (Qt.Key_Down, self.view.setFocus)):
+            a = QAction(self.find); a.setShortcut(QKeySequence(key)); a.setShortcutContext(Qt.WidgetShortcut)
+            a.triggered.connect(lambda _=False, slot=slot: slot()); self.find.addAction(a)
+        self.find.hide()
+        self.b_log = QPushButton(objectName="strip")
+        self.b_log.setFocusPolicy(Qt.NoFocus)
+        self.b_log.clicked.connect(lambda: self.show_details(self.log.isHidden()))
+        upper = QWidget(); ul = QVBoxLayout(upper); ul.setContentsMargins(0, 0, 0, 0); ul.setSpacing(6)
+        ul.addWidget(self.find); ul.addWidget(self.stack, 1); ul.addWidget(self.b_log)
+        right.addWidget(upper); right.addWidget(self.log)
+        right.setStretchFactor(0, 1); right.setSizes([440, 140])
+        self.vsplit, self.log_sizes = right, [440, 140]
+        self.details = self.settings.value("details", False, bool)     # 使用者自己打開的，下次也打開
+        self.folded = None                      # 自動展開後，使用者又收起來的失敗任務
+        self.log.setVisible(self.details)
+        self.split = main = QSplitter(childrenCollapsible=False)
+        main.addWidget(self.tree); main.addWidget(right)
+        main.setStretchFactor(1, 1); main.setSizes([180, 980])
+        root = QWidget(); lay = QVBoxLayout(root); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
+        inner = QWidget(); il = QVBoxLayout(inner); il.setContentsMargins(8, 8, 8, 8); il.addWidget(main)
+        lay.addWidget(inner, 1)
+        self.tip_bar = QWidget(objectName="tips")
+        self.tip_bar.setAttribute(Qt.WA_StyledBackground)
+        lay.addWidget(self.tip_bar)
+        self.setCentralWidget(root)
+
+    def show_details(self, on):
+        """按「詳細資訊」：打開會記住；收起時，正在看的失敗任務也不再自動打開。"""
+        self.details = on
+        self.settings.setValue("details", on)
+        sel = self.selected()
+        self.folded = None if on else sel[0] if sel else None
+        self.show_log_panel(sel[0] if sel else None)
+
+    def show_log_panel(self, t):
+        """平常收起來；選到需要處理的檔案時自動展開，說明原因。"""
+        if t is not self.folded:
+            self.folded = None
+        on = self.details or t is not None and bool(t.why) and t is not self.folded
+        self.b_log.setIcon(icon("open" if on else "closed"))
+        self.b_log.setText(tr("詳細資訊：{0}", t.name) if t else tr("詳細資訊"))
+        if on == self.log.isHidden():
+            if not on:
+                self.log_sizes = self.vsplit.sizes()
+            self.log.setVisible(on)
+            if on:
+                self.vsplit.setSizes(self.log_sizes)
+                self.log.scrollToBottom()
+                QTimer.singleShot(0, lambda: self.view.scrollTo(self.view.currentIndex()))
+
+    def _status(self):
+        self.s_count, self.s_left, self.s_sched, self.s_disk = QLabel(), QLabel(), QLabel(), QLabel()
+        for w in (self.s_count, self.s_left, self.s_sched):
+            self.statusBar().addWidget(w)
+        self.s_space = QLabel()
+        self.s_quota = QLabel()
+        self.s_quota.setToolTip(tr("換到其他網路後，可以按「立即重試」"))
+        self.s_quota.linkActivated.connect(lambda _: self.engine.retry_quota())
+        self.s_rest = QLabel()
+        self.s_rest.setToolTip(tr("解壓縮完一組後讓硬碟降溫，時間到會自動繼續。可以在「選項 → 進階設定 → 解壓縮」調整"))
+        self.s_rest.linkActivated.connect(lambda _: (self.engine.skip_rest(), self.on_second()))
+        self.s_hold = QLabel()
+        self.s_hold.linkActivated.connect(self.on_hold_link)
+        self.s_fail = QLabel()
+        self.s_fail.linkActivated.connect(lambda _: self.retry_failed())
+        self.s_scan = QLabel()
+        self.s_scan.linkActivated.connect(lambda _: self.cancel_scan())
+        self.s_undo = QLabel()
+        self.s_undo.linkActivated.connect(lambda _: self.undo())
+        # 需要留意的事放在狀態列上方獨立一行，沒有事就不顯示，也不會和狀態列的文字擠在一起
+        self.tips = [self.s_scan, self.s_fail, self.s_space, self.s_quota, self.s_hold, self.s_rest, self.s_undo]
+        row = QHBoxLayout(self.tip_bar); row.setContentsMargins(14, 5, 14, 5); row.setSpacing(28)
+        for w in self.tips:
+            w.setMinimumWidth(1)            # 視窗很窄時可以縮，不要把視窗撐大
+            row.addWidget(w)
+        row.addStretch(1)
+        self.statusBar().addPermanentWidget(QLabel(tr("速度上限")))
+        self.limit = QDoubleSpinBox(minimum=0, maximum=1000, singleStep=1, decimals=1, suffix=" MB/s", specialValueText=tr("不限制"))
+        self.limit.setKeyboardTracking(False)
+        self.limit.setToolTip(tr("所有下載加起來的速度上限，0 表示不限制"))
+        self.limit.valueChanged.connect(self.quick_limit)
+        self.statusBar().addPermanentWidget(self.limit)
+        self.statusBar().addPermanentWidget(self.s_disk)
+
+    def resizeEvent(self, e):
+        """視窗變窄時依序收起次要資訊，檔名才看得清楚。"""
+        super().resizeEvent(e)
+        if not hasattr(self, "split"):
+            return
+        w = self.width()
+        self.fit_bar()
+        self.view.setColumnHidden(4, w < 1040)
+        self.view.setColumnHidden(3, w < 960)
+        if self.narrow != (w < 1000):       # 只在跨過門檻時調整，保留使用者自己拉的寬度
+            self.narrow = w < 1000
+            self.s_disk.setVisible(not self.narrow)      # 讓位給剩餘時間；空間不足時仍會另外提示
+            if self.narrow:
+                self.wide = self.widths()
+                self.set_widths({2: 116, 5: 150, "side": 150})
+            else:
+                self.set_widths(self.wide)
+
+    def fit_bar(self):
+        """工具列放不下文字時只顯示圖示，按鈕和速度圖才不會被收起來。"""
+        self.a_graph.setVisible(self.width() >= 1060)
+        self.bar.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        if self.bar.sizeHint().width() > self.width():
+            self.bar.setToolButtonStyle(Qt.ToolButtonIconOnly)
+
+    def widths(self):
+        return {**{c: self.view.columnWidth(c) for c in range(1, 7) if not self.view.isColumnHidden(c)}, "side": self.split.sizes()[0]}
+
+    def set_widths(self, widths):
+        for c, w in widths.items():
+            if c != "side":
+                self.view.setColumnWidth(c, w)
+        side = widths.get("side", 180)
+        self.split.setSizes([side, max(1, self.width() - side)])
+
+    def load_layout(self):
+        """還原上次的欄寬與分隔位置；資料不合理就用預設值。"""
+        try:
+            cols = [int(x) for x in self.settings.value("columns", []) or []]
+            split = [int(x) for x in self.settings.value("messages", []) or []]
+        except (TypeError, ValueError):
+            return
+        if len(cols) == 7 and all(40 <= x <= 1200 for x in cols):
+            widths = {**dict(enumerate(cols[:6], 1)), "side": cols[6]}
+            if widths[6] == 128:            # 舊版的預設寬度，放不下「重試」按鈕
+                widths[6] = 186
+            if self.narrow:
+                self.wide = widths
+            else:
+                self.set_widths(widths)
+        if len(split) == 2 and min(split) > 0:
+            self.log_sizes = split
+            self.vsplit.setSizes(split)
+
+    def save_layout(self):
+        now = {**{1: 84, 2: 136, 3: 88, 4: 86, 5: 160, 6: 186}, **self.wide, **({} if self.narrow else self.widths())}
+        self.settings.setValue("columns", [str(now[k]) for k in (1, 2, 3, 4, 5, 6, "side")])
+        self.settings.setValue("messages", [str(x) for x in (self.log_sizes if self.log.isHidden() else self.vsplit.sizes())])
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(1500, self.fresh_taskbar)     # 工作列按鈕剛建立，之前設的進度不算
+
+    def fresh_taskbar(self):
+        self.taskbar.last = None
+        self.refresh()
+
+    # ---------- 外觀 ----------
+    def retheme(self):
+        """換外觀後，重畫所有圖示和有顏色的文字。"""
+        for a in self.actions():
+            if a.property("ico"):
+                a.setIcon(icon(a.property("ico"), a.property("tint") or "icon"))
+        self.a_off.setIcon(icon("power", "red"))
+        for i, (_, state, ico) in enumerate(self.FILTERS):
+            self.tree.topLevelItem(i).setIcon(0, icon(ico, STATE_COLOR.get(state, "icon")))
+        self.s_space.setStyleSheet(f"color:{color('red')}")
+        self.s_quota.setStyleSheet(f"color:{color('amber')}")
+        self.s_rest.setStyleSheet(f"color:{color('amber')}")
+        self.s_hold.setStyleSheet(f"color:{color('amber')}")
+        self.s_fail.setStyleSheet(f"color:{color('red')}")
+        self.model.retheme(); self.model.refresh(); self.refresh()
+        self.graph.update()
+        if self.adder:
+            self.adder.retheme()
+
+    def use_theme(self):
+        theme.apply(QApplication.instance(), self.settings.value("theme", "auto"))
+        self.retheme()
+
+    def on_scheme(self, *_):
+        """Windows 切換深色或淺色。"""
+        dark = theme.is_dark(QApplication.instance(), self.settings.value("theme", "auto"))
+        if dark != (theme.now["back"] == theme.DARK["back"]):
+            QTimer.singleShot(0, self.use_theme)
+
+    # ---------- 更新畫面 ----------
+    def selected(self):
+        """選取的任務；選到整組時就是組內所有檔案。"""
+        out = {}
+        for ix in sorted(self.view.selectionModel().selectedRows()):
+            t = ix.data(Qt.UserRole)
+            out.update(dict.fromkeys(t.tasks if isinstance(t, Group) else [t]))
+        return list(out)
+
+    def on_double(self, ix):
+        t = ix.data(Qt.UserRole)
+        if t.lock:
+            self.enter_password()
+        elif ix.column() == 5:
+            self.edit_expiry()
+        elif isinstance(t, Group):
+            self.model.toggle(t)
+        else:
+            self.open_folder()
+
+    def on_remedy(self, t, what):
+        """按了失敗項目旁的「重試」或「輸入密碼」。先選取它，再做和選單相同的事。"""
+        row = next((i for i, x in enumerate(self.model.rows) if x is t), None)
+        if row is None:
+            return
+        self.view.selectRow(row)
+        if what == "retry":
+            self.unzip_now() if t.state == DONE else self.engine.start([t])
+        else:
+            QTimer.singleShot(0, self.enter_password if t.lock else self.unzip_password)       # 等滑鼠事件結束再開視窗
+
+    def begin_find(self):
+        self.find.show(); self.find.setFocus(); self.find.selectAll()
+
+    def end_find(self):
+        self.find.clear(); self.find.hide()
+        self.view.setFocus()
+
+    def targets(self):
+        return self.selected() or list(self.engine.tasks)
+
+    def refresh(self):
+        tasks, sel = self.engine.tasks, self.selected()
+        for i, (name, state, _) in enumerate(self.FILTERS):
+            n = sum(matches(t, state) for t in tasks)
+            it = self.tree.topLevelItem(i)
+            it.setText(0, tr(name)); it.setText(1, f"{n} ")
+            it.setHidden(not n and state not in (None, RUN, DONE) and it is not self.tree.currentItem())
+            it.setForeground(0, QColor(color("text" if n else "gray")))
+            it.setForeground(1, QColor(color("gray" if not n or state not in (FAIL, X_FAIL) else "red")))
+        self.stack.setCurrentIndex(1 if tasks else 0)
+        pool = sel or tasks
+        self.a_start.setEnabled(any(t.state in (PAUSE, FAIL) and not t.lock for t in pool))
+        self.a_key.setEnabled(any(t.lock for t in sel))
+        self.a_pause.setEnabled(any(t.state in (RUN, WAIT) for t in pool))
+        self.a_sort.setEnabled(len(tasks) > 1)
+        self.a_clear.setEnabled(bool(self.finished()))
+        self.a_undo.setEnabled(bool(self.removed))
+        self.a_check.setEnabled(not self.engine.checking and any(t.state in (PAUSE, WAIT, FAIL) and not t.lock for t in pool))
+        self.a_unplan.setEnabled(any(t.start_at for t in pool))
+        self.a_stop_x.setEnabled(any(t.x == "run" for t in sel))
+        for a in (self.a_del, self.a_up, self.a_down, self.a_top, self.a_bottom, self.a_exp, self.a_copy, self.a_memo):
+            a.setEnabled(bool(sel))
+        self.a_erase.setEnabled(bool(sel) and not any(t.x == "run" for t in sel))
+        self.a_run.setEnabled(len(sel) == 1 and sel[0].state == DONE)
+        self.a_export.setEnabled(bool(tasks))
+        zips = [t for t in sel if extractor.volume_of(t.name)]
+        self.a_unzip_pw.setEnabled(bool(zips))
+        self.a_unzip.setEnabled(any(t.state == DONE and t.x not in ("run", "wait") for t in zips))
+        left = sum(t.size - t.done for t in tasks if t.state in (RUN, WAIT))
+        speed = sum(t.speed for t in tasks)
+        self.s_count.setText(tr("完成 {0} / {1}", sum(t.x != 'fail' for t in self.finished()), len(tasks)))
+        self.speed_text = tr("{0}/s　", human(speed)) if speed and self.width() < 1060 else ""      # 速度圖收起時改顯示在這裡
+        self.s_left.setText(self.speed_text + tr("剩餘 {0}", human(left)) + (("" if self.narrow else tr("，約 {0}", clock(left / speed))) + self.finish_text(left / speed) if speed else "") if left else "")
+        self.tell_failed()
+        self.show_tips()
+        self.show_log(sel[0] if sel else None)
+        self.show_log_panel(sel[0] if sel else None)
+        active = [t for t in tasks if t.state in (RUN, WAIT)]
+        self.batch = (self.batch | set(active)) & set(tasks) if active else set()
+        size = sum(t.size for t in self.batch)
+        pct = sum(t.done for t in self.batch) * 100 // size if size else 0
+        title = tr("{0}% － {1}", pct, NAME) if active else app_title()
+        if self.windowTitle() != title:
+            self.setWindowTitle(title)
+            if self.tray:
+                self.tray.setToolTip(title)
+        held = self.engine.offline or self.engine.quota_until > time.time()
+        self.taskbar.show(int(self.winId()), pct if active else None, PAUSED if held else NORMAL)
+
+    # ---------- 暫時停止 ----------
+    def for_a_while(self, kind):
+        """從右下角選單暫停或限速一小時；空字串是立即恢復。"""
+        self.quick, self.quick_until = kind, time.time() + 3600 if kind else 0.0
+        self.on_second()
+
+    def metered(self):
+        """手機熱點或 Windows 標示為計量付費的網路。"""
+        return self.settings.value("metered", True, bool) and self.network is not None and self.network.isMetered()
+
+    def check_holds(self):
+        """決定現在能不能下載，並在狀態列說明原因。每秒執行一次。"""
+        s, e, now = self.settings, self.engine, time.time()
+        if self.quick and not now < self.quick_until <= now + 3601:      # 時間到，或時鐘被調過
+            self.quick = ""
+        battery = s.value("battery", False, bool) and system.on_battery()
+        if not battery:
+            self.battery_ok = False
+        window = not s.value("window", False, bool) or in_window(
+            QTime.currentTime().toString("HH:mm"), s.value("w_start", "23:00"), s.value("w_end", "07:00"))
+        e.hold("paused" if self.quick == "paused" else "battery" if battery and not self.battery_ok else "" if window else "window")
+        self.a_normal.setEnabled(bool(self.quick))
+        running = any(t.state == RUN for t in e.tasks)
+        metered = running and self.metered()
+        if metered and not self.metered_told:
+            self.metered_told = True
+            self.notice(tr("正在使用手機流量"), tr("目前是手機熱點或計量付費網路，下載會用掉流量。不想繼續的話，請到主視窗按「暫停」。"))
+        elif not self.metered():
+            self.metered_told = False
+        text, link, tip = "", "", ""
+        if self.quick:
+            until = f"{datetime.fromtimestamp(self.quick_until):%H:%M}"
+            text = tr("暫停到 {0}", until) if self.quick == "paused" else tr("限速 5 MB/s 到 {0}", until)
+            link = tr("立即恢復")
+        elif e.hold_why == "battery" and any(t.state == WAIT or t.x == "wait" for t in e.tasks):
+            text, link, tip = tr("使用電池，已暫停"), tr("仍要下載"), tr("插上電源後會自動繼續。可以在「選項 → 進階設定 → 排程與速度」關閉")
+        elif metered:
+            text, link, tip = tr("使用手機流量中"), tr("暫停"), tr("目前是手機熱點或計量付費網路")
+        self.s_hold.setText(f'{text}　<a href="#" style="color:{color("blue")}">{link}</a>' if text else "")
+        self.s_hold.setToolTip(tip)
+
+    def on_hold_link(self, _):
+        if self.quick:
+            self.for_a_while("")
+        elif self.engine.hold_why == "battery":
+            self.battery_ok = True
+            self.on_second()
+        else:
+            self.engine.pause(list(self.engine.tasks))
+            self.on_second()
+
+    def finish_text(self, seconds):
+        """預計幾點完成。下載時段結束前做不完時就不顯示，免得誤導。"""
+        s, end = self.settings, time.time() + seconds
+        if s.value("window", False, bool) and end > next_at(QTime.fromString(s.value("w_end", "07:00"), "HH:mm")):
+            return ""
+        same = date.fromtimestamp(end) == date.today()
+        return tr("，{0} 完成", f"{datetime.fromtimestamp(end):%H:%M}" if self.narrow and same else when_text(end))
+
+    def show_tips(self):
+        for w in self.tips:
+            w.setVisible(bool(w.text()))
+        self.tip_bar.setVisible(any(w.text() for w in self.tips))
+
+    def tell_failed(self):
+        bad = [t for t in self.engine.tasks if t.state == FAIL]
+        text = tr("{0} 個失敗", len(bad)) if bad else ""
+        if any(not t.hopeless for t in bad):
+            text += tr("　<a href=\"#\" style=\"color:{0}\">全部重試</a>", color("blue"))
+        self.s_fail.setText(text)
+        self.s_fail.setToolTip(tr("連結已過期或失效的不會重試，請寄件人重新提供連結") if any(t.hopeless for t in bad) else "")
+
+    def retry_failed(self):
+        self.engine.start([t for t in self.engine.tasks if t.state == FAIL and not t.hopeless])
+
+    def finished(self):
+        """真正結束的任務；還在等待或正在解壓縮的不算。"""
+        return [t for t in self.engine.tasks if t.state == DONE and t.x not in ("wait", "run", "hold", "parts")]
+
+    def show_log(self, t):
+        key = (t, t.log_seq) if t else None
+        if key == self.shown:
+            return
+        self.shown = key
+        self.log.setHorizontalHeaderLabels([tr("時間"), tr("訊息：{0}", t.name) if t else tr("訊息")])
+        rows = t.log if t else []
+        self.log.setRowCount(len(rows))
+        for r, (ts, text) in enumerate(rows):
+            self.log.setItem(r, 0, QTableWidgetItem(f"{datetime.fromtimestamp(ts):%H:%M:%S}"))
+            self.log.setItem(r, 1, QTableWidgetItem(text))
+        self.log.scrollToBottom()
+
+    def copy_log(self):
+        """複製選取的訊息；沒選就全部複製。"""
+        rows = sorted({i.row() for i in self.log.selectedIndexes()}) or range(self.log.rowCount())
+        QGuiApplication.clipboard().setText("\n".join("  ".join(self.log.item(r, c).text() for c in (0, 1)) for r in rows))
+
+    def log_menu(self, pos):
+        if self.log.rowCount():
+            m = QMenu(self)
+            m.addAction(tr("複製選取的訊息") if self.log.selectedIndexes() else tr("複製全部訊息"), self.copy_log)
+            m.exec(self.log.viewport().mapToGlobal(pos))
+
+    def on_second(self):
+        self.check_finished()
+        self.graph.push(sum(t.speed for t in self.engine.tasks))
+        busy = any(t.state == RUN or t.x == "run" for t in self.engine.tasks)
+        if time.monotonic() >= self.next_disk:      # 閒置時少查，外接硬碟才能休息
+            self.next_disk = time.monotonic() + (2 if busy and self.isVisible() else 30)
+            free = free_space(self.settings.value("folder", default_folder()))
+            self.s_disk.setText(tr("磁碟可用 {0}", human(free)) if free is not None else "")
+        if time.monotonic() >= self.next_bar:       # 檔案總管重新啟動後，工作列的進度要重新設定
+            self.next_bar = time.monotonic() + 60
+            self.taskbar.last = None
+            if self.taskbar.ptr is None:
+                self.taskbar = Taskbar()
+        s = self.settings
+        limited = s.value("window", False, bool)
+        self.check_holds()
+        self.check_use()
+        self.apply_speed()
+        self.clear_finished()
+        planned = [t for t in self.engine.tasks if t.state == PAUSE and t.start_at and not t.lock]
+        self.engine.keep_awake = bool(planned) or any(t.state == WAIT or t.x == "wait" for t in self.engine.tasks) and self.engine.hold_why != "battery"     # 用電池等待時，讓電腦可以睡眠
+        if due := [t for t in planned if t.start_at <= time.time()]:
+            self.engine.start(due)
+            planned = [t for t in planned if t not in due]
+        text = []
+        if planned:
+            text.append(tr("定時 {0} 個，最近 {1} 開始", len(planned), when_text(min(t.start_at for t in planned))))
+        if self.slow_now():
+            text.append(tr("限速時段，上限 {0} MB/s", f"{self.engine.limit.rate / 1024**2:.1f}".removesuffix(".0")))
+        if self.busy_now and (now := [w for on, w in ((s.value("busy_slow", False, bool) and any(t.state == RUN for t in self.engine.tasks), tr("放慢下載")),
+                                                    (s.value("busy_unzip", False, bool) and any(t.x in ("run", "wait") for t in self.engine.tasks), tr("暫停解壓縮"))) if on]):
+            text.append(tr("使用電腦中：{0}", tr("、").join(now)))
+        if limited:
+            text.append(tr("下載時段 {0}–{1}", s.value('w_start', '23:00'), s.value('w_end', '07:00'))
+                        + ("" if self.engine.hold_why != "window" else tr("，現在等待中")))
+        self.s_sched.setText(tr("　").join(text))
+        short = self.engine.space_short
+        self.s_space.setText(tr("空間不足，還差 {0}", human(short)) if short else "")
+        until = self.engine.quota_until
+        if until != self.saved_quota and not self.engine.hold_busy:
+            self.saved_quota = until
+            self.settings.setValue("quota_until", until)
+        hold = tr("網站要求放慢，預計 {0} 自動繼續", when_text(until)) if self.engine.hold_busy else ""
+        self.s_quota.setText(tr("連不到 transfer.it，網路恢復後自動繼續") if self.engine.offline else hold if hold and until > time.time() else tr("流量額度用完，預計 {0} 自動繼續　<a href=\"#\" style=\"color:{1}\">立即重試</a>", when_text(until), color("blue"))
+                             if until > time.time() else "")
+        rest = self.engine.rest_until() if any(t.x == "wait" for t in self.engine.tasks) else 0
+        self.s_rest.setText(tr("硬碟休息到 {0}　<a href=\"#\" style=\"color:{1}\">立即繼續</a>", time.strftime("%H:%M", time.localtime(rest)), color("blue")) if rest else "")
+        if self.adder and self.adder.isVisible():
+            self.adder.show_when(); self.adder.stop_waiting()
+        if self.s_undo.text() and time.monotonic() > self.undo_until:     # 過期就不能復原，也不再占用記憶體
+            self.removed = []
+            self.s_undo.clear()
+            self.a_undo.setEnabled(False)
+        self.show_tips()
+        self.auto_news()
+        self.auto_remind()
+        self.auto_check()
+        self.offer_join()
+
+    def clear_finished(self):
+        """把成功的檔案從清單移除。同一個連結要全部成功；有失敗或未解壓縮的就整組留著。"""
+        if not self.settings.value("clear_done", False, bool):
+            self.seen_done.clear()
+            return
+        now, ready = time.monotonic(), []
+        for g in units(self.engine.tasks, True):        # 同一個連結全部完成才一起移除，整組的進度才不會倒退
+            if all(t.state == DONE and t.x in ("", "ok") and not t.busy for t in g):
+                ready += g
+        self.seen_done = {t: self.seen_done.get(t, now) for t in ready}
+        if gone := [t for t in ready if now - self.seen_done[t] >= CLEAR_AFTER]:
+            self.cleared += len(gone) if self.was_active else 0     # 這一輪結束時一起計入完成數量
+            self.engine.remove(gone)
+
+    def pop(self, title, text, act=None):
+        """Windows 通知；act 是點通知時要做的事，預設叫出主視窗。"""
+        self.notice_act = act
+        self.tray.showMessage(title, text, self.windowIcon())
+
+    def on_notice_click(self):
+        (self.notice_act or self.to_front)()
+
+    def show_result(self):
+        """點「下載結束」的通知：有失敗就跳到失敗的檔案，否則開啟最後完成的檔案位置。"""
+        bad = [t for t in self.engine.tasks if t.state == FAIL or t.x == "fail"]
+        if bad:
+            self.to_front()
+            return self.select_tasks(bad)
+        for row in sorted(self.engine.history.values(), key=lambda v: v[2], reverse=True)[:1]:
+            path = Path(str(row[3])) if len(row) > 3 else None
+            if path and path.is_dir():
+                return QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+            if path and reveal(path):
+                return
+            if path and path.parent.is_dir():
+                return QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+        self.to_front()
+
+    def notice(self, title, text):
+        """不打斷使用者的通知。"""
+        self.last_notice = text
+        log.event("notice shown")
+        self.statusBar().showMessage(text, 60000)
+        if self.tray:
+            self.pop(title, text)
+
+    def auto_remind(self):
+        """三天內和一天內到期時各提醒一次。"""
+        if time.time() < self.next_remind or not self.settings.value("remind", True, bool):
+            return
+        self.next_remind = time.time() + 60
+        due = []
+        for t in self.engine.tasks:
+            level = urgency(t) if t.state != DONE else 0
+            if level and (not t.warned or level < t.warned):
+                t.warned = level
+                due.append(t)
+        if due:
+            first = min(due, key=lambda t: t.expiry)
+            text = tr("「{0}」{1} 到期，還沒下載完", first.name, when_text(first.expiry))
+            self.notice(tr("檔案快到期了"), text + (tr("，另外還有 {0} 個", len(due) - 1) if len(due) > 1 else ""))
+
+    def auto_check(self):
+        """定時和等待下載時段的任務，每隔幾小時確認連結還在不在。"""
+        e = self.engine
+        if time.time() < self.next_check or e.checking or e.offline or not self.settings.value("recheck", True, bool):
+            return
+        todo = [t for t in e.tasks if t.state == PAUSE and t.start_at and not t.lock or t.state == WAIT and not e.allowed]
+        self.next_check = time.time() + (CHECK_EVERY if todo else 300)      # 沒有定時任務時，過幾分鐘再看
+        self.quiet = bool(e.check_links(todo))
+
+    def offer_join(self):
+        """不同連結的同名分割檔，問過才合併。"""
+        if self.asking or not any(t.x == "parts" for t in self.engine.tasks) or QApplication.activeModalWidget():
+            return
+        for g in self.engine.join_candidates():
+            key = tuple(sorted(t.id for t in g))
+            if key in self.asked:
+                continue
+            self.asked.add(key)
+            self.asking = True
+            if self.a_off.isChecked() or self.settings.value("auto_join", False, bool):     # 沒有人在，不能停在詢問視窗
+                g[0].say(tr("自動合併不同連結的分割檔"))
+                self.engine.join_group(g)
+                self.asking = False
+                return
+            ok = QMessageBox.question(self, tr("合併分割檔"), tr("這些分割檔來自不同連結，是同一套嗎？\n確定的話會合併解壓縮。\n\n")
+                                      + "\n".join(t.name for t in g[:10])) == QMessageBox.Yes
+            self.asking = False
+            if ok and all(t in self.engine.tasks for t in g):
+                self.engine.join_group(g)
+            return
+
+    # ---------- 操作 ----------
+    def add(self, text=None, activate=True):
+        """開啟新增視窗；text 為 None 時帶入剪貼簿裡還沒加過的連結。"""
+        d = self.open_adder(activate)
+        if text is None:
+            found = take_links(QGuiApplication.clipboard().text())
+            new = self.new_only(found)
+            d.add_pairs(new)
+            self.tell_known(d, found, new)
+        else:
+            d.add_pairs(take_links(text))
+
+    def paste(self):
+        """主動貼上：清單裡已有的連結也帶入，才能補選檔案或重新下載。"""
+        self.add(QGuiApplication.clipboard().text())
+
+    # ---------- 不用確認的自動下載 ----------
+    def can_auto(self, new):
+        """能不能直接下載：視窗沒有打開、沒有草稿，而且都沒有下載過。"""
+        self.why_ask = ""
+        if not self.settings.value("auto", False, bool) or self.adder and self.adder.isVisible():
+            return False
+        codes = {k.split(":")[0] for k in self.engine.history}
+        waiting = self.adder.pairs() and not self.adder.auto if self.adder else self.vault.pending
+        if waiting or self.vault.drafts:        # 新增視窗還沒建立時，上次的草稿在 vault 裡
+            self.why_ask = tr("還有沒加入的草稿，所以先打開視窗，沒有自動下載。")
+        elif any(link.rsplit("/", 1)[-1] in codes for link, _ in new):
+            self.why_ask = tr("有以前下載過的連結，所以先打開視窗，沒有自動下載。")
+        if self.why_ask:
+            log.event("countdown skipped")
+        return not self.why_ask
+
+    def auto_add(self, new, left_out):
+        d = self.ready_adder()
+        d.auto = True
+        d.capture_links(new)
+        d.expect([link for link, _ in new])
+        n = len(d.pairs())
+        self.toast.begin(tr("偵測到 {0} 個連結", n), (tr("有 {0} 個已經在清單裡，沒有重複加入。", left_out) if left_out else "")
+                         + (tr("壓縮檔有密碼的話，現在去複製。") if d.recent and self.settings.value("next_pw", True, bool) else "")
+                         + tr("滑鼠移到這裡會暫停倒數，擋住時可以拖開。"))
+
+    def auto_go(self):
+        self.toast.stop()                       # 按「立即開始」時也要關閉提示
+        d = self.adder
+        if not self.auto_on():                  # 倒數時關閉了功能
+            self.auto_ended()
+            return
+        d.auto = False
+        if d.ok.isEnabled():
+            self.submit(auto=True)
+        else:                                   # 例如儲存資料夾無效，要使用者處理
+            self.open_adder()
+
+    def auto_on(self):
+        return self.settings.value("watch", True, bool) and self.settings.value("auto", False, bool)
+
+    def auto_ended(self):
+        """倒數時關閉了「直接下載」或「自動偵測」：不送出，改到新增視窗確認。"""
+        self.open_adder().say(tr("已關閉直接下載。連結還在這裡，要下載請按「加入下載」"), "amber")
+
+    def auto_off(self):
+        """不習慣倒數：關閉「直接下載」，這批連結改到新增視窗確認。"""
+        self.settings.setValue("auto", False)
+        self.tell_empty()
+        self.open_adder()
+
+    def auto_cancel(self):
+        self.toast.stop()
+        self.adder.auto = False
+        self.adder.reject()
+
+    def on_seven(self, ok):
+        """裝好 7-Zip 後，把之前因為沒有程式而沒解開的壓縮檔解開。"""
+        if ok:
+            self.apply_options()
+            self.engine.extract([t for t in self.engine.tasks if t.state == DONE and t.x == "skip" and t.x_note == "tool"])
+
+    def ready_adder(self):
+        """準備好新增視窗，但不顯示。"""
+        if self.adder is None:
+            self.adder = AddDialog(self.settings, self.vault)
+            self.adder.submitted.connect(self.submit)
+            self.adder.dropped.connect(self.next_draft)
+            self.adder.purposes = self.engine.purposes
+        if not self.adder.isVisible() and not self.adder.pairs():       # 草稿有自己的儲存位置
+            self.adder.folder.setText(self.settings.value("folder", default_folder()))
+        return self.adder
+
+    def open_adder(self, activate=True):
+        d = self.ready_adder()
+        self.toast.stop(); d.auto = False
+        if not d.isVisible() and not d.pairs():
+            self.take_draft()
+        if not d.isVisible():
+            d.offer()
+            d.setAttribute(Qt.WA_ShowWithoutActivating, not activate)   # 自動跳出時不搶焦點
+            d.place()
+            d.show()
+            d.expect([link for link, _ in d.pairs()])       # 之前「存成草稿」的連結也可以接著填密碼
+        if activate:
+            d.raise_(); d.activateWindow()
+        elif not d.pinned:                  # 沒有固定在最上層時，可能被瀏覽器擋住
+            d.raise_(); QApplication.alert(d)
+        return d
+
+    def default_sizes(self):
+        """主視窗和新增視窗都回到預設大小，並移到螢幕中間。"""
+        self.showNormal()
+        area = self.screen().availableGeometry()
+        self.resize(min(1160, area.width()), min(700, area.height()))
+        QMainWindow.move(self, area.center() - self.rect().center())    # self.move 是調整下載順序
+        if self.adder:
+            if self.adder.isMaximized():
+                self.adder.showNormal()
+            self.adder.default_size()
+        else:
+            for key in ("add_size", "add_size_compact", "add_pos", "add_pw_width"):
+                self.settings.remove(key)
+
+    def new_only(self, pairs):
+        """自動偵測時，濾掉已經在清單裡的連結，避免一直跳視窗。手動新增不受限。"""
+        have = {t.link for t in self.engine.tasks}
+        return [p for p in pairs if p[0] not in have]
+
+    def submit(self, auto=False):
+        """把視窗裡的連結排進讀取的隊伍。前一批還沒讀完也可以繼續加。"""
+        d = self.adder
+        items = d.pairs()
+        folder = os.path.normpath(d.folder.text().strip())
+        d.use_folder(folder)
+        self.settings.setValue("folder", folder)
+        if not auto and d.direct.isChecked():
+            self.settings.setValue("auto", True)
+            self.tell_empty()
+        mode = "now" if d.now.isChecked() else "later" if d.later.isChecked() else "manual"
+        self.queue.append(self.revive_batch(batch(items, d.details(), next_at(d.at.time()) if mode == "later" else None, auto)))
+        self.settings.remove("draft")
+        self.vault.pending = []
+        self.keep_reading()             # 加入清單前先保留，中途結束也不會遺失
+        self.settings.sync()
+        self.vault.save()                       # 存不了會提醒；仍然可以下載，內容還在記憶體裡
+        d.reset(); d.hide()
+        if not auto:
+            self.to_front()
+        self.next_batch()
+        self.next_draft()
+
+    @staticmethod
+    def revive_batch(b):
+        """把一批的存檔內容變成讀取佇列的格式。"""
+        try:
+            d = json.loads(b["draft"])
+        except ValueError:
+            d = {}
+        d = d if isinstance(d, dict) else {}
+        folder, expiry, mode = d.get("folder"), d.get("expiry"), d.get("mode")
+        return {"items": dict(b["items"]), "unlocking": {}, "place": (os.path.normpath(folder) if isinstance(folder, str) and folder else default_folder(),
+                expiry if type(expiry) in (int, float) and 0 < expiry < 2**40 else None), "purpose": clean_purpose(str(d.get("purpose") or "")),
+                "mode": "manual" if mode == "manual" or mode == "later" and not b["start_at"] else "later" if mode == "later" else "now",
+                "start_at": b["start_at"], "draft": b["draft"], "auto": b["auto"]}
+
+    def keep_reading(self):
+        """還沒加入清單的連結：正在處理的和排隊的。每批連同自己的設定保存。"""
+        now = {"items": self.items, "draft": self.draft, "start_at": self.start_at, "auto": self.auto}
+        self.vault.batches = [batch(b["items"].items(), b["draft"], b["start_at"], b["auto"]) for b in (now, *self.queue) if b["items"]]
+
+    def take_draft(self):
+        """把下一批等著確認的連結放進新增視窗。"""
+        if not self.vault.drafts:
+            return False
+        b = self.vault.drafts.pop(0)
+        self.adder.restore(b["draft"]); self.adder.add_pairs(b["items"])
+        self.adder.remember()
+        return True
+
+    def next_draft(self):
+        """處理完一批後，接著顯示下一批。"""
+        if not self.quitting and self.vault.drafts and not self.adder.isVisible() and not self.adder.pairs():
+            self.open_adder()
+            self.tell_drafts()
+
+    def tell_drafts(self, note=""):
+        """說明新增視窗裡的連結為什麼在這裡，以及後面還有幾批。"""
+        n = len(self.vault.drafts)
+        more = tr("另外還有 {0} 批設定不同的連結，處理完這一批後會接著顯示。", n) if n else ""
+        if note or more:
+            self.adder.say(" ".join(x for x in (note, more) if x), "amber")
+
+    def next_batch(self):
+        """讀取下一批。一次只處理一批，確認視窗才不會互相干擾。"""
+        if self.quitting:
+            return
+        if self.scanning or not self.queue:
+            self.show_scan()
+            return
+        b = self.queue.pop(0)
+        self.items, self.unlocking, self.place, self.purpose = b["items"], b["unlocking"], b["place"], b["purpose"]
+        self.mode, self.start_at, self.draft, self.auto = b["mode"], b["start_at"], b["draft"], b["auto"]
+        self.scan(b.get("passwords") or [(link, link_keys.get(link, "")) for link in self.items])
+
+    def show_scan(self):
+        """在清單下方顯示還在讀取幾個連結。"""
+        n = (len(self.items or self.unlocking) if self.analyzing else 0) + sum(len(b["items"] or b["unlocking"]) for b in self.queue)
+        self.s_scan.setText(tr("正在讀取 {0} 個連結…　<a href=\"#\" style=\"color:{1}\">取消</a>", n, color("blue")) if n else "")
+        self.show_tips()
+
+    def scan(self, items):
+        """在背景讀取連結；items：[(連結, 下載密碼)]。"""
+        self.scanning = self.analyzing = True
+        self.show_scan()
+        folder, expiry = self.place
+        self.engine.analyze(items, expiry, folder)
+
+    def cancel_scan(self):
+        """取消讀取，連同排隊中的。需要密碼的還列在清單上，之後可以再輸入。"""
+        if self.quitting or not (self.analyzing or self.queue):
+            return
+        back = []
+        if self.analyzing:
+            self.engine.cancel_analyze()
+            self.scanning = self.analyzing = False
+            back.append((self.items, self.draft))
+            self.items, self.unlocking = {}, {}
+        back += [(b["items"], b["draft"]) for b in self.queue]
+        self.queue = []
+        self.show_scan()
+        for items, draft in back:
+            if items:
+                self.bring_back(items.items(), draft=draft)
+
+    def bring_back(self, pairs, note="", draft=None):
+        """沒有加入的連結放回新增視窗，連同儲存位置、用途等設定。視窗裡已經有設定不同的另一批時，先排隊，不混在一起。"""
+        d, draft = self.ready_adder(), self.draft if draft is None else draft
+        if d.pairs() and not same_draft(d.details(), draft):
+            self.vault.drafts.append(batch(pairs, draft))
+        else:
+            if not d.pairs():
+                d.restore(draft)
+            d.add_pairs(pairs)
+        self.items = {}
+        self.keep_reading()
+        d.remember()
+        self.open_adder()
+        self.tell_drafts(note)
+
+    def enter_password(self):
+        """輸入選取連結的下載密碼，正確就讀取檔案並開始下載。密碼不會存檔。"""
+        busy = [t for b in ({"unlocking": self.unlocking}, *self.queue) for t in b["unlocking"].values()]
+        locked = [t for t in self.selected() if t.lock and t not in busy]
+        if not locked:
+            return
+        title = locked[0].name if len(locked) == 1 else tr("套用到選取的 {0} 個連結", len(locked))
+        text = ask_secret(self, tr("下載密碼"), tr("{0}\n請輸入下載密碼：", title)).strip()
+        if text:
+            self.queue.append({"items": {}, "unlocking": {t.link: t for t in locked}, "place": (locked[0].folder, locked[0].expiry), "purpose": "", "mode": "now",
+                               "start_at": None, "draft": "", "auto": False, "passwords": [(t.link, text) for t in locked]})
+            self.next_batch()
+
+    def on_unlocked(self, tasks, errors):
+        waiting, self.unlocking = self.unlocking, {}
+        for link, why, kind in errors:
+            t = waiting[link]
+            t.say(why)
+            if kind == "password":
+                t.lock = "wrong"
+            elif kind == "gone":
+                t.state, t.fail = FAIL, "連結已失效"
+        if errors:
+            QMessageBox.warning(self, tr("部分連結無法讀取"), "\n".join(tr("{0}\n　{1}", x, why) for x, why, _ in errors))
+        for link, old in waiting.items():
+            new = [t for t in tasks if t.link == link]
+            if not new or old not in self.engine.tasks:         # 讀取時已經從清單移除
+                continue
+            for t in new:                       # 沿用加入時的資料夾、到期日與開始方式
+                t.expiry, t.memo = old.expiry or t.expiry, old.memo
+            self.engine.relocate(new, old.folder)
+            self.mode = "later" if old.start_at else "manual" if old.held else "now"
+            self.start_at = old.start_at
+            self.accept_tasks(new)
+            added = [t for t in self.engine.tasks if t in new]
+            if added and old in self.engine.tasks:
+                if self.settings.value("manual", False, bool):      # 自己排過順序：放回原本的位置
+                    at = self.engine.tasks.index(old)
+                    head = [t for t in self.engine.tasks[:at] if t not in added]
+                    tail = [t for t in self.engine.tasks[at + 1:] if t not in added]
+                    self.engine.tasks = head + added + tail
+                self.engine.remove([old])
+        self.engine.changed.emit()
+
+    # ---------- 剪貼簿 ----------
+    def on_clipboard(self):
+        if self.settings.value("watch", True, bool) and not QGuiApplication.clipboard().ownsClipboard():
+            self.read_clipboard()
+
+    def read_clipboard(self, tries=4):
+        """其他程式剛複製完時，Windows 剪貼簿可能還被占用而讀不到，稍後再試幾次。"""
+        if self.quitting or not self.settings.value("watch", True, bool):
+            return
+        mime = QGuiApplication.clipboard().mimeData()
+        formats = mime.formats() if mime else []
+        if any(x in f for f in formats for x in CLIP_IGNORE):
+            return                      # 密碼管理程式標示「不要監看」的內容
+        text = mime.text() if mime and mime.hasText() else ""
+        if text:
+            self.on_copied(text)
+        elif tries > 1 and (not formats or mime.hasText()):
+            QTimer.singleShot(120, lambda: self.read_clipboard(tries - 1))
+
+    def on_copied(self, text):
+        if found := take_links(text[:200000]):
+            if (new := self.new_only(found)) and self.can_auto(new):
+                self.auto_add(new, len(found) - len(new))
+            elif new:
+                d = self.open_adder(activate=False)
+                d.capture_links(new)
+                self.tell_known(d, found, new)
+                if self.why_ask:
+                    d.explain({}, " ".join(x for x in (self.why_ask, d.past) if x))
+            else:
+                self.show_known([link for link, _ in found])
+        elif self.adder and self.adder.capture_key(text):
+            if self.adder.auto:
+                self.toast.begin(self.toast.text, tr("已記住下載密碼。"))
+        elif self.adder and self.settings.value("next_pw", True, bool):
+            links = self.adder.capture_password(text)
+            if links and self.adder.auto:       # 沒有視窗可以確認：同一批都用這個密碼，不對時會再試其他的
+                self.adder.apply_password(links, text)
+                self.toast.begin(self.toast.text, tr("已把剛複製的文字當成解壓縮密碼。不對的話請按「修改」。"))
+            elif len(links) > 1:
+                QTimer.singleShot(0, lambda: self.ask_password(links, text))
+
+    def tell_known(self, d, found, new):
+        """在新增視窗說明：哪些連結沒有放進來、為什麼，以及哪些以前下載過。"""
+        have = {link for link, _ in new}
+        codes = {link.rsplit("/", 1)[-1] for link in have}
+        old = [v[2] for k, v in self.engine.history.items() if k.split(":")[0] in codes]
+        d.explain({link: (pw, "　".join(self.about_link(link).split("\n"))) for link, pw in found if link not in have},
+                  tr("這裡面有以前下載過的檔案（{0:%Y-%m-%d} 完成）。", datetime.fromtimestamp(max(old))) if old else "")
+
+    def about_link(self, link):
+        """清單裡某個連結的名稱和狀態，兩行。"""
+        ts = [t for t in self.engine.tasks if t.link == link]
+        g = Group(link)
+        g.tasks = g.whole = ts
+        done = [self.engine.history[t.id][2] for t in ts if t.id in self.engine.history]
+        row = f"{ts[0].name if len(ts) == 1 else g.name}\n" + tr("狀態：{0}", ts[0].status if len(ts) == 1 else g.status)
+        if done and all(t.state == DONE for t in ts):
+            row += tr("，{0:%Y-%m-%d %H:%M} 下載完成", datetime.fromtimestamp(max(done)))
+        return row
+
+    def show_known(self, links):
+        """複製的連結都已經在清單裡：跳出提示說明，不搶走目前視窗的焦點。"""
+        last, when = self.known_last
+        if links == last and time.monotonic() - when < 2:
+            return                          # 同一次複製，Windows 可能通知好幾次
+        self.known_last = links, time.monotonic()
+        if self.known_box:
+            self.known_box.close()
+        lines = [self.about_link(link) for link in links[:5]]
+        if len(links) > 5:
+            lines.append("…")
+        self.known_box = box = QMessageBox(QMessageBox.Information, NAME, "", parent=self)
+        box.setText(tr("這個連結已經在清單裡，沒有重複加入") if len(links) == 1 else tr("這 {0} 個連結都已經在清單裡，沒有重複加入", len(links)))
+        box.setInformativeText("\n\n".join(lines))
+        show = box.addButton(tr("在清單中顯示"), QMessageBox.ActionRole)
+        again = box.addButton(tr("重新下載…"), QMessageBox.ActionRole)
+        close = box.addButton(tr("關閉"), QMessageBox.RejectRole)
+        for b in (show, again):
+            b.setAutoDefault(False)
+        box.setDefaultButton(close); box.setEscapeButton(close)
+        show.clicked.connect(lambda: self.show_links(links))
+        again.clicked.connect(lambda: self.add("\n".join(links)))
+
+        def gone():
+            if self.known_box is box:
+                self.known_box = None
+        box.finished.connect(gone)
+        box.setAttribute(Qt.WA_DeleteOnClose); box.setAttribute(Qt.WA_ShowWithoutActivating)
+        box.setWindowFlag(Qt.WindowStaysOnTopHint)
+        box.setModal(False)
+        box.show()
+
+    def show_links(self, links):
+        """把視窗帶到前面，並選取這些連結的任務。"""
+        self.to_front()
+        self.select_tasks([t for t in self.engine.tasks if t.link in links])
+
+    def select_tasks(self, tasks):
+        """切到看得到這些任務的分類，展開並選取。"""
+        links = list(dict.fromkeys(t.link for t in tasks))
+        self.find.clear(); self.find.hide()
+        done = all(is_over(t) for t in tasks)
+        self.tree.setCurrentItem(self.tree.topLevelItem([s for _, s, _ in self.FILTERS].index(DONE if done else None)))
+        for link in links:
+            self.model.closed.discard(link)
+        self.model.refresh()
+        self.view.clearSelection()
+        pick, flags = self.view.selectionModel(), QItemSelectionModel.Select | QItemSelectionModel.Rows
+        rows = [i for i, t in enumerate(self.model.rows) if t in tasks]
+        for i in rows:
+            pick.select(self.model.index(i, 0), flags)
+        if rows:
+            self.view.scrollTo(self.model.index(rows[0], 0))
+        self.view.setFocus()
+
+    def ask_password(self, links, text):
+        if not self.adder or not self.adder.isVisible():
+            return
+        if QMessageBox.question(self.adder, tr("套用密碼"), tr("要把剛複製的文字當成這 {0} 個連結的解壓縮密碼嗎？", len(links))) == QMessageBox.Yes and self.adder.isVisible():
+            self.adder.apply_password(links, text)
+
+    # ---------- 關機與結束 ----------
+    def save_all(self):
+        queue_ok = self.engine._save()
+        if self.adder:
+            self.adder.remember()  # 將目前尚未送出的欄位也存入草稿
+        vault_ok = self.vault.save()
+        self.settings.sync()
+        return queue_ok and vault_ok and self.settings.status() == QSettings.NoError
+
+    @property
+    def action(self):
+        a = self.settings.value("off_action", "shutdown")
+        return a if a in ACTIONS and system.allowed(a) else "shutdown"      # 換到不支援休眠的電腦時改為關機
+
+    @property
+    def action_word(self):
+        return tr(ACTIONS[self.action])
+
+    def off_clicked(self, on):
+        n = sum(t.state == PAUSE and not t.start_at for t in self.engine.tasks)
+        if on and n:
+            QMessageBox.information(self, self.a_off.text(), tr("清單裡有 {0} 個暫停的任務。\n要先開始或移除這些任務，才會自動{1}。", n, self.action_word))
+
+    def blocking(self):
+        """還不能關機或睡眠的原因；可以時回傳空字串。"""
+        ts = self.engine.tasks
+        if self.scanning or self.queue or self.engine.leaving or any(t.state in (RUN, WAIT) or t.x in ("wait", "run") for t in ts):
+            return tr("還有下載或解壓縮在進行")
+        if self.adder and self.adder.auto:
+            return tr("有連結正在倒數，還沒加入清單")
+        if any(t.lock for t in ts):
+            return tr("有連結需要下載密碼")
+        if any(t.state == PAUSE for t in ts):
+            return tr("還有暫停或定時的任務")
+        if any(t.x in ("hold", "parts") or t.x == "skip" and t.x_note not in ("exists", "unused") for t in ts):
+            return tr("有壓縮檔還沒解開")
+        if any(t.state == FAIL or t.x == "fail" for t in ts) and not self.settings.value("off_anyway", False, bool):
+            return tr("有檔案下載或解壓縮失敗")
+        return ""
+
+    def countdown_off(self, seconds=60):
+        self.to_front()
+        box = QMessageBox(QMessageBox.Warning, tr("準備{0}", self.action_word), "", parent=self)
+        box.setWindowFlag(Qt.WindowStaysOnTopHint)
+        cancel = box.addButton(tr("取消{0}", self.action_word), QMessageBox.RejectRole)
+        now = box.addButton(tr("立即{0}", self.action_word), QMessageBox.AcceptRole)
+        box.setDefaultButton(cancel); box.setEscapeButton(cancel)
+        end = time.monotonic() + seconds
+        result, word = [], self.action_word
+
+        def tick():
+            left = int(end - time.monotonic() + 0.99)
+            box.setText(tr("全部下載已結束，電腦將在 {0} 秒後{1}。", max(0, left), word))
+            if self.blocking():             # 倒數途中加入新任務就停止倒數，等它完成再說
+                result.append("busy")
+            elif left <= 0:
+                result.append("off")
+            if result:
+                timer.stop(); box.done(0)
+        timer = QTimer(box, interval=200, timeout=tick)
+        tick(); timer.start()
+        if not result:
+            box.exec()
+        timer.stop()
+        if "busy" in result:
+            return
+        self.a_off.setChecked(False)
+        if "off" in result or box.clickedButton() is now:
+            if why := self.blocking():          # 按「立即」的瞬間剛好有新任務
+                self.notice(self.a_off.text(), tr("沒有{0}：{1}", word, why))
+                return
+            if not self.save_all():         # 存檔失敗不能關機或睡眠
+                self.notice(self.a_off.text(), tr("資料尚未成功存檔，已取消電源動作。"))
+                return
+            if self.action == "shutdown":
+                self.quitting = True
+                self.close()
+                self.power_off("shutdown")
+            elif not self.power_off(self.action):
+                self.notice(self.a_off.text(), tr("無法進入{0}，請確認 Windows 的電源設定", word))
+
+    def quit(self):
+        if any(t.state == RUN for t in self.engine.tasks):
+            q = tr("還有檔案正在下載，確定要結束嗎？\n下次開啟後按「開始」，會從中斷處繼續。")
+        elif any(t.x == "run" for t in self.engine.tasks):
+            q = tr("正在解壓縮，確定要結束嗎？\n壓縮檔會保留，下次開啟後會重新解壓縮。")
+        elif any(t.state == WAIT or t.start_at for t in self.engine.tasks):
+            q = tr("還有等待或定時的任務，程式結束後不會執行，確定要結束嗎？\n定時的時間會保留；下次開啟時如果已經過了，會立即開始。")
+        else:
+            q = ""
+        if q:
+            self.to_front()
+            if QMessageBox.question(self, tr("結束程式"), q) != QMessageBox.Yes:
+                return
+        self.quitting = True
+        self.close()
+
+    def end_session(self):
+        """Windows 登出或關機：直接存檔結束，不要擋住系統。"""
+        self.quitting = True
+        if self.adder:
+            self.adder.remember(); self.adder.save_size()
+        self.settings.sync()
+        self.engine.shutdown()
+
+    def options(self):
+        d = OptionsDialog(self, self.settings, self.vault)
+        before, was_auto = self.settings.value("lang", "auto"), self.settings.value("auto", False, bool)
+        if d.exec() == QDialog.Accepted:
+            d.save()
+            if self.settings.value("lang", "auto") != before:
+                QMessageBox.information(self, tr("語言（Language）"), tr("重新開啟程式後，會改用新的語言。\nRestart BeeGet to apply the new language."))
+            if d.failed:
+                QMessageBox.warning(self, tr("開機時自動啟動"), tr("無法變更開機自動啟動的設定，可能受到公司電腦的限制。"))
+            if d.wiped or not d.save_pw.isChecked():
+                self.vault.forget()
+                if self.adder:
+                    self.adder.forget_passwords()
+            self.apply_options()
+            if self.adder:
+                self.adder.use_defaults()
+                self.adder.offer()
+            self.vault.save()
+            self.next_disk = 0
+            self.on_second()
+            if not self.auto_on() and self.toast.isVisible():
+                if self.adder and self.adder.auto:
+                    self.auto_ended()
+                self.toast.stop()
+            if d.auto.isChecked() and d.watch.isChecked() and not was_auto and not self.toast.isVisible():
+                self.toast.sample()
+        d.deleteLater()
+
+    def show_settings(self):
+        """在檔案總管選取 settings.ini。Microsoft Store 版 Python 會把檔案轉存到別處，所以要換成實際路徑。"""
+        self.save_layout()                  # 確保檔案已經建立
+        self.settings.sync()
+        path = os.path.realpath(self.settings.fileName())
+        if not os.path.isfile(path) or not reveal(path):
+            QMessageBox.warning(self, tr("開啟設定檔位置"), tr("無法開啟或寫入設定檔：\n{0}", path))
+
+    def apply_options(self):
+        s = self.settings
+        self.model.grouped = s.value("group", True, bool)
+        self.arrange()
+        self.use_theme()
+        self.jobs.setValue(s.value("jobs", 3, int))
+        self.engine.set_jobs(self.jobs.value())
+        self.apply_speed()
+        self.engine.naming = s.value("naming", "title")
+        self.tell_empty()
+        self.a_off.setText(tr("完成後{0}", self.action_word)); self.extras["off"][0].setText(self.a_off.text())
+        self.fit_bar()
+        self.a_off.setToolTip(tr("全部下載和解壓縮成功後讓電腦{0}，執行前會倒數 60 秒。只對這一次有效", self.action_word))
+        self.engine.max_retry = s.value("retry", 5, int)
+        self.engine.reserve = max(1, s.value("reserve", 1, int)) * GB
+        self.vault.persist = s.value("save_pw", True, bool)
+        self.limit.blockSignals(True)
+        self.limit.setValue(s.value("limit", 0.0, float))
+        self.limit.blockSignals(False)
+        self.engine.unzip = {
+            "flat": s.value("x_where", "beside") == "same",
+            "on": s.value("unzip", True, bool), "tool": s.value("tool", "") or extractor.find_tool(),
+            "scope": s.value("x_scope", "all"), "after": s.value("x_after", "keep"), "clash": s.value("x_clash", "rename"),
+            "level": s.value("x_level", "normal"), "rest": s.value("x_rest", 0, int),
+            "folder": s.value("x_folder", "") if s.value("x_where", "beside") == "fixed" else ""}
+
+    def tell_empty(self):
+        """清單空白時的提示；關閉自動偵測時，複製連結不會有反應，說法不同。"""
+        watch = self.settings.value("watch", True, bool)
+        self.e_title.setText(tr("複製 transfer.it 連結就會開始") if watch else tr("還沒有下載任務"))
+        auto = watch and self.settings.value("auto", False, bool)
+        self.e_hint.setText(tr("螢幕中間會倒數後自動加入。也可以按 Ctrl+V，或把連結拖進來") if auto else tr("會自動跳出新增視窗。也可以按 Ctrl+V，或把連結拖進來") if watch else
+                            tr("複製 transfer.it 連結後按 Ctrl+V，或把連結拖進來"))
+
+    def password_not_saved(self):
+        """密碼沒有存成功：每次開啟程式只提醒一次。"""
+        if not self.warned_save:
+            self.warned_save = True
+            QTimer.singleShot(0, lambda: self.tell(tr("密碼無法存檔"), tr("連結和解壓縮密碼沒有存到磁碟，關閉程式後會消失。\n請確認程式資料夾可以寫入，而且磁碟還有空間。")))
+
+    def history_not_saved(self):
+        """下載紀錄沒有存成功：每次開啟程式只提醒一次。原本的檔案沒有動。"""
+        if not self.warned_history and not self.quitting:
+            self.warned_history = True
+            QTimer.singleShot(0, lambda: self.quitting or self.tell(tr("下載紀錄無法存檔"), tr("最近的下載紀錄沒有存到磁碟，原本的紀錄還在。\n請確認程式資料夾可以寫入，而且磁碟還有空間。")))
+
+    def tell(self, title, text):
+        """不擋住操作的提示窗。"""
+        box = QMessageBox(QMessageBox.Warning, title, text, QMessageBox.Close, self)
+        box.button(QMessageBox.Close).setText(tr("關閉"))
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.setModal(False)
+        box.show()
+
+    def tell_problems(self):
+        """啟動時讀取資料遇到的問題。"""
+        if self.engine.load_problem:
+            self.tell(tr("下載清單"), self.engine.load_problem)
+            self.engine.load_problem = ""
+        if self.vault.unreadable:
+            self.vault.unreadable = False
+            self.tell(tr("密碼"), tr("儲存的密碼無法解開，可能是從別台電腦或別的 Windows 帳號複製過來的，請重新輸入。"))
+
+    def passwords_for(self, t):
+        own = [self.vault.unzip.get(t.id), self.vault.archive.get(t.link)]
+        return [p for p in own if p], [*message_passwords(t.message), *self.vault.common]
+
+    def quick_limit(self, value):
+        self.settings.setValue("limit", value)
+        self.apply_speed()
+
+    def slow_now(self):
+        s = self.settings
+        return s.value("slow", False, bool) and in_window(QTime.currentTime().toString("HH:mm"), s.value("s_start", "08:00"),
+                                                         s.value("s_end", "23:00"))
+
+    def in_use(self):
+        """有人正在用這台電腦。判斷不出來時當成沒有。"""
+        idle = system.idle_seconds()
+        return idle is not None and idle < AWAY
+
+    def check_use(self):
+        """有人用電腦時放慢下載、暫停解壓縮。每秒執行一次；兩個選項都沒開就不檢查。"""
+        s = self.settings
+        slow, stop = s.value("busy_slow", False, bool), s.value("busy_unzip", False, bool)
+        self.busy_now = (slow or stop) and self.in_use()
+        self.engine.pause_extract(stop and self.busy_now)
+
+    def apply_speed(self):
+        """總速度上限；在分時段限速的時間內，取兩者較低的。"""
+        rates = [self.settings.value("limit", 0.0, float)]
+        if self.slow_now():
+            rates.append(self.settings.value("slow_limit", 5.0, float))
+        if self.busy_now and self.settings.value("busy_slow", False, bool):
+            rates.append(self.settings.value("busy_rate", 5.0, float))
+        if self.quick == "slow":
+            rates.append(5.0)
+        rate = int(min((x for x in rates if x > 0), default=0) * 1024**2)
+        if rate != self.engine.limit.rate:
+            self.engine.limit.set_rate(rate)
+
+    def to_front(self):
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self.show(); self.raise_(); self.activateWindow()
+
+    def check_finished(self):
+        """佇列從有工作變成沒有工作時通知一次；手動暫停不算。"""
+        tasks = self.engine.tasks
+        active = any(t.state in (RUN, WAIT) or t.x in ("wait", "run") for t in tasks)
+        worked, self.engine.worked = self.was_active or self.engine.worked, False      # 一秒內就完成的也算
+        paused = any(t.state == PAUSE for t in tasks)
+        if worked and not active and paused and self.a_off.isChecked():
+            self.last_notice = tr("沒有{0}：{1}", self.action_word, self.blocking())
+            self.statusBar().showMessage(self.last_notice, 60000)
+            if self.tray:
+                self.pop(tr("沒有{0}", self.action_word), self.blocking())
+        elif worked and not active and not paused and tasks:
+            bad = sum(t.state == FAIL or t.x == "fail" for t in tasks)
+            text = tr("{0} 個檔案已完成", self.cleared + sum(t.state == DONE and t.x != 'fail' for t in tasks))
+            self.cleared = 0
+            text = self.with_purposes(text) + (tr("，{0} 個失敗", bad) if bad else "")
+            why = self.blocking() if self.a_off.isChecked() else ""
+            if why:
+                text += tr("。沒有{0}：{1}", self.action_word, why)
+                self.statusBar().showMessage(tr("沒有{0}：{1}", self.action_word, why), 60000)
+            if self.settings.value("notify", True, bool):
+                QApplication.alert(self)
+                if self.tray:
+                    self.pop(tr("下載結束"), text, self.show_result)
+            self.last_notice = text
+            if self.a_off.isChecked() and not why:
+                QTimer.singleShot(0, self.countdown_off)
+        if not active and not self.engine.tasks:
+            self.cleared = 0                # 剩下的任務被手動移除時，不要把數量帶到下一輪
+        self.was_active = active
+
+    def with_purposes(self, text):
+        """通知加上這一輪完成的檔案用途，不用打開程式就知道是哪些。"""
+        since, self.round_at = self.round_at, int(time.time()) + 1
+        rows = sorted((r for r in self.engine.history.values() if r[2] >= since and len(r) > 4 and r[4]), key=lambda r: r[2])
+        used = list(dict.fromkeys(str(r[4]) for r in rows))
+        if not used:
+            return text
+        return tr("{0}（{1}）", text, tr("、").join(used[:3]) + (tr("等") if len(used) > 3 else ""))
+
+    def on_analyzed(self, tasks, errors):
+        if self.quitting or not self.analyzing:
+            return
+        self.analyzing = False
+        self.show_scan()
+        # 選檔與警告對話框會運行巢狀事件迴圈；處理完成前禁止另一批覆寫 self.items。
+        try:
+            self._consume_analysis(tasks, errors)
+        finally:
+            self.scanning = False
+            QTimer.singleShot(0, self.next_batch)
+
+    def _consume_analysis(self, tasks, errors):
+        if self.unlocking:
+            return self.on_unlocked(tasks, errors)
+        bad = {link: kind for link, _, kind in errors}
+        locked = [link for link, kind in bad.items() if kind == "password"]
+        for link, pw in self.items.items():
+            if pw and (link in locked or any(t.link == link for t in tasks)):
+                self.vault.archive[link] = pw
+        again = [(link, pw) for link, pw in self.items.items() if bad.get(link) == "retry"]
+        wrong = {link for link in locked if link_keys.get(link)}        # 文字裡寫的下載密碼不對
+        for link in self.items:
+            if bad.get(link) != "retry":
+                link_keys.pop(link, None)
+        self.vault.save()
+        if rest := [e for e in errors if e[2] != "password"]:
+            text = "\n".join(tr("{0}\n　{1}", x, why) for x, why, _ in rest)
+            self.tell(tr("部分連結無法讀取"), text) if self.auto else QMessageBox.warning(self, tr("部分連結無法讀取"), text)
+        for t in tasks:
+            t.memo = self.purpose
+        links, note = {t.link for t in tasks}, ""
+        if tasks and not self.accept_tasks(tasks):
+            again += [(link, pw) for link, pw in self.items.items() if link in links]
+            note = tr("沒有加入清單，連結還在這裡。不需要的話，按「取消」清除")
+        elif tasks and self.auto:
+            t = tasks[0]
+            self.notice(tr("已自動加入"), tr("{0}（{1} 個檔案）", with_memo(group_title(t) if len(links) == 1 else tr("{0} 個連結", len(links)), t.memo), len(tasks)))
+        folder, expiry = self.place
+        new = [self.engine.add_locked(link, folder, expiry, self.mode == "manual", self.start_at) for link in locked]
+        for t in filter(None, new):
+            t.memo = self.purpose
+            if t.link in wrong:
+                t.lock = "wrong"
+        if locked:
+            self.arrange()
+            self.engine.changed.emit()
+            if new := [t for t in new if t]:
+                self.select_tasks(new)
+            self.statusBar().showMessage(tr("有 {0} 個連結需要下載密碼，請按清單上的「輸入密碼」", len(locked)), 60000)
+        # 任務可能已進入記憶體，但尚未寫到 tasks.json；先落盤才可清除 reading。
+        if not self.engine._save():
+            again = list(self.items.items())
+            note = tr("下載清單無法存檔，已保留連結草稿，請確認磁碟和資料夾權限。")
+        if again:                           # 帶回新增視窗，稍後再試
+            self.bring_back(again, note)
+            return
+        self.items = {}
+        self.keep_reading()
+        if self.adder and self.adder.pairs():
+            self.adder.remember()           # 讀取時又加入的另一批
+        else:
+            self.settings.remove("draft")
+            self.vault.save()
+
+    def choose(self, tasks):
+        """讓使用者勾選檔案；取消則回傳空清單。"""
+        if len(tasks) < 2 or self.auto or self.engine.one_set(tasks) or not self.settings.value("pick", True, bool):
+            return tasks
+        d = PickDialog(self, tasks, self.shortage, self.engine.reserve)
+        ok = d.exec() == QDialog.Accepted
+        out = d.chosen() if ok else []
+        if ok and d.always.isChecked():
+            self.settings.setValue("pick", False)
+        d.deleteLater()
+        return out
+
+    def still_there(self, t):
+        """以前下載過的檔案（或解開後的資料夾）現在還在不在。"""
+        if t.exists:
+            return True
+        row = self.engine.history.get(t.id, [])
+        if len(row) > 3 and there(row[3]):
+            return True
+        return any(o.id == t.id and (there(o.path) or o.x_dir and there(o.x_dir)) for o in self.engine.tasks)
+
+    def duplicates(self, tasks):
+        """處理下載過的檔案。壓縮檔可能解完就刪了，所以也要看下載紀錄。"""
+        here = {t.id for t in self.engine.tasks}
+        old = [t for t in tasks if t.exists or t.id in here or t.id in self.engine.history]
+        if not old:
+            return tasks
+        gone = [t for t in old if not self.still_there(t)]
+        mode = self.settings.value("dup", "ask")
+        if self.auto and mode == "ask":         # 沒有下載紀錄但磁碟上有同名檔案：驗證內容，正確就不用重新下載
+            mode = "skip"
+        if mode == "ask":
+            box = QMessageBox(QMessageBox.Question, tr("下載過的檔案"), "", parent=self)
+            box.setText(tr("有 {0} 個檔案以前下載過，要重新下載嗎？", len(old)) if not gone else
+                        tr("有 {0} 個檔案以前下載過，其中 {1} 個現在找不到了，要重新下載嗎？", len(old), len(gone)))
+            rows = [t.name + (tr("（找不到檔案）") if t in gone else "") for t in [*gone, *(t for t in old if t not in gone)]]
+            box.setInformativeText("\n".join(rows[:8]) + ("\n…" if len(rows) > 8 else "")
+                                   + tr("\n\n選「略過」時，沒有下載紀錄的同名檔案會先驗證內容，不正確才重新下載。"))
+            skip = box.addButton(tr("略過這些"), QMessageBox.AcceptRole)
+            missing = box.addButton(tr("只下載找不到的"), QMessageBox.ActionRole) if gone and len(gone) < len(old) else None
+            again = box.addButton(tr("重新下載"), QMessageBox.ActionRole)
+            cancel = box.addButton(tr("取消"), QMessageBox.RejectRole)
+            for b in (missing, again):
+                if b:
+                    b.setAutoDefault(False)
+            box.setDefaultButton(skip); box.setEscapeButton(cancel)
+            box.exec()
+            if box.clickedButton() is cancel:
+                return None
+            if missing is not None and box.clickedButton() is missing:
+                tasks = [t for t in tasks if t not in old or t in gone]
+                mode, old = "again", gone
+            else:
+                mode = "again" if box.clickedButton() is again else "skip"
+        if mode == "skip":
+            rest = [t for t in tasks if t not in old or t.exists and t.id not in here
+                    and t.id not in self.engine.history]    # 來路不明的同名檔案，交給下載流程驗證
+            if not rest and self.settings.value("dup", "ask") == "skip":
+                self.statusBar().showMessage(tr("{0} 個檔案以前下載過，已略過", len(old))
+                                             + (tr("，其中 {0} 個現在找不到了", len(gone)) if gone else ""), 15000)
+            return rest
+        links, used = {t.link for t in old}, {str(t.path).lower() for t in self.engine.tasks}
+        for link in links:              # 同一個連結整批換到新資料夾，分割檔才不會被拆開
+            batch = [t for t in tasks if t.link == link]
+            if any(there(t.path) or str(t.path).lower() in used for t in batch):
+                self.engine.allocate(batch)
+            for t in batch:
+                t.look_at_disk()
+        return tasks
+
+    def accept_tasks(self, tasks):
+        """確認後加入清單。使用者按了取消時回傳 False，連結要還給他。"""
+        busy = {t.id for t in self.engine.tasks if t.state != DONE}
+        tasks = [t for t in tasks if t.id not in busy]
+        if not tasks:
+            self.statusBar().showMessage(tr("這些檔案都已經在清單裡了"), 8000)
+            return True
+        for step in (self.choose, self.duplicates, self.separate, self.check_big, self.check_space, self.check_metered):
+            tasks = step(tasks)
+            if not tasks:                       # 略過所有下載過的檔案，不算取消
+                return step == self.duplicates and tasks is not None
+        self.engine.tasks += tasks          # 先排好順序再開始，先到期的才會先下載
+        if self.settings.value("manual", False, bool):
+            self.arrange()                  # 使用者自己排過順序，新的放在最後
+        else:
+            self.by_expiry()
+        if self.mode == "later":
+            for t in tasks:
+                t.start_at = self.start_at
+        for t in tasks:
+            t.warned = urgency(t)           # 剛加入時使用者已經看到到期日，不用馬上提醒
+        self.engine.admit(tasks, self.mode == "now")
+        self.on_second()
+        self.model.refresh()
+        if not any(self.model.shows(t) for t in tasks):   # 停在別的分類或正在搜尋時，要看得到剛加入的
+            self.select_tasks(tasks)
+        return True
+
+    def separate(self, tasks):
+        """不同連結可能有相同的檔案路徑（資料夾只用標題或不建立時）：後加入的整批換到新資料夾。"""
+        used = {str(t.path).lower() for t in self.engine.tasks}
+        for link in dict.fromkeys(t.link for t in tasks):
+            batch = [t for t in tasks if t.link == link]
+            if any(blocked(t.path) or str(t.path).lower() in used or any(str(p).lower() in used for p in t.path.parents) for t in batch):
+                self.engine.allocate(batch, used)
+                for t in batch:
+                    t.look_at_disk()
+            used |= {str(t.path).lower() for t in batch}
+        return tasks
+
+    def shortage(self, tasks):
+        """(下載還差多少, 含解壓縮還差多少, 說明文字)"""
+        down = full = 0
+        keep = self.engine.reserve
+        lines = []
+        for folder, free, d, f in self.engine.space_plan(tasks):
+            if d + keep - free > 0 or f + keep - free > 0:
+                lines.append(tr("{0}　可用 {1}（保留 {3} GB），下載需要 {2}", Path(folder).anchor, human(free), human(d), keep // GB)
+                             + (tr("，連同解壓縮約 {0}", human(f)) if f > d else ""))
+            down = max(down, d + keep - free if d else 0)
+            full = max(full, f + keep - free if f else 0)
+        return max(0, down), max(0, full), "\n".join(lines)
+
+    def check_space(self, tasks):
+        """空間不足就警告；回傳使用者決定要加入的任務。"""
+        while True:
+            self.engine._free.clear()
+            down, full, detail = self.shortage(tasks)
+            if not full:
+                self.settings.setValue("folder", tasks[0].folder)
+                return tasks
+            if self.auto:
+                self.to_front()
+            box = QMessageBox(QMessageBox.Warning, tr("磁碟空間"), "", parent=self)
+            fit = go = None
+            other = box.addButton(tr("換資料夾…"), QMessageBox.AcceptRole)
+            if down:
+                box.setText(tr("磁碟空間不足，下載還差 {0}", human(down)))
+                fit = box.addButton(tr("只加入放得下的"), QMessageBox.ActionRole)
+                fit.setAutoDefault(False)
+                chosen = []
+                for g in sorted(self.engine.groups(tasks), key=lambda g: g[0].order):   # 分割檔整組一起
+                    if not self.shortage([*chosen, *g])[0]:
+                        chosen += g
+                fit.setEnabled(bool(chosen))
+            else:
+                box.setText(tr("夠下載，但解壓縮時可能還差約 {0}", human(full)))
+                go = box.addButton(tr("仍要加入"), QMessageBox.ActionRole)
+                go.setAutoDefault(False)
+                detail += tr("\n\n解開後的大小是估算的。空間真的不夠時，會保留壓縮檔並等待，清出空間後自動繼續。")
+                if self.engine.unzip["after"] != "delete":
+                    detail += tr("\n在「選項」設定解壓縮成功後直接刪除壓縮檔，可以減少需要的空間。")
+            cancel = box.addButton(tr("取消"), QMessageBox.RejectRole)
+            box.setInformativeText(detail)
+            box.setDefaultButton(other); box.setEscapeButton(cancel)
+            box.exec()
+            hit = box.clickedButton()
+            if fit is not None and hit is fit:
+                return chosen
+            if go is not None and hit is go:
+                return tasks
+            if hit is not other:
+                return []
+            d = QFileDialog.getExistingDirectory(self, tr("選擇其他資料夾"), tasks[0].folder)
+            if d:
+                self.engine.relocate(tasks, os.path.normpath(d)); keep_folder(self.settings, os.path.normpath(d))
+                self.separate(tasks)        # 新的資料夾裡也可能有同名的任務
+                tasks = self.check_big(tasks)
+                if not tasks:
+                    return []
+
+    def check_big(self, tasks):
+        """FAT32 磁碟放不下 4 GB 以上的單一檔案：下載前就提醒，不用等到最後才失敗。"""
+        while True:
+            big = [t for t in tasks if t.size >= 4 * GB and file_system(t.folder) in FAT]
+            if not big:
+                return tasks
+            if self.auto:
+                self.to_front()
+            box = QMessageBox(QMessageBox.Warning, tr("磁碟格式"), tr("這個磁碟放不下 4 GB 以上的檔案"), parent=self)
+            box.setInformativeText(tr("{0} 是 FAT32 格式，單一檔案最大 4 GB。以下檔案會失敗：\n\n{1}\n\n請改存到其他磁碟，或把隨身碟改成 exFAT 或 NTFS 格式（格式化會清除裡面的資料）。",
+                                      Path(big[0].folder).anchor, "\n".join(f"{t.name}　{human(t.size)}" for t in big[:6]) + ("\n…" if len(big) > 6 else "")))
+            other = box.addButton(tr("換資料夾…"), QMessageBox.AcceptRole)
+            rest = [t for t in tasks if t not in big]
+            skip = box.addButton(tr("略過這些"), QMessageBox.ActionRole)
+            skip.setAutoDefault(False); skip.setEnabled(bool(rest))
+            cancel = box.addButton(tr("取消"), QMessageBox.RejectRole)
+            box.setDefaultButton(other); box.setEscapeButton(cancel)
+            box.exec()
+            if box.clickedButton() is skip:
+                return rest
+            if box.clickedButton() is not other:
+                return []
+            if d := QFileDialog.getExistingDirectory(self, tr("選擇其他資料夾"), tasks[0].folder):
+                self.engine.relocate(tasks, os.path.normpath(d)); keep_folder(self.settings, os.path.normpath(d))
+                self.separate(tasks)
+
+    def check_metered(self, tasks):
+        """用手機熱點時，大檔案先問過再下載。定時的到時候網路可能不同，開始後才提醒。"""
+        size = sum(t.size for t in tasks)
+        if self.mode != "now" or size < METERED_ASK or not self.metered():
+            return tasks
+        if self.auto:
+            self.to_front()
+        box = QMessageBox(QMessageBox.Question, tr("正在使用手機流量"), tr("這批檔案共 {0}，要用手機流量下載嗎？", human(size)), parent=self)
+        box.setInformativeText(tr("目前是手機熱點或計量付費網路。選「先不下載」會加入清單，之後選取檔案按「開始」就能下載。"))
+        later = box.addButton(tr("先不下載"), QMessageBox.AcceptRole)
+        go = box.addButton(tr("仍要下載"), QMessageBox.ActionRole); go.setAutoDefault(False)
+        cancel = box.addButton(tr("取消"), QMessageBox.RejectRole)
+        box.setDefaultButton(later); box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is go:
+            self.metered_told = True            # 已經問過，不用再通知
+        elif box.clickedButton() is later:
+            self.mode = "manual"
+        else:
+            return []
+        return tasks
+
+    # ---------- 連結狀態與診斷 ----------
+    def check_links(self):
+        n = self.engine.check_links(self.targets())
+        if n:
+            self.quiet = False
+            self.statusBar().showMessage(tr("正在檢查 {0} 個連結…", n))
+            self.refresh()
+
+    def on_links_checked(self, results):
+        kinds = [k for k, _ in results.values()]
+        gone, unknown = kinds.count("gone"), kinds.count("unknown")
+        if self.quiet:
+            self.quiet = False
+            if gone:
+                self.notice(tr("連結已失效"), tr("排定的下載有 {0} 個連結已失效，請寄件人重新提供", gone))
+            return
+        self.statusBar().clearMessage()
+        text = tr("有效 {0} 個", kinds.count('ok')) + (tr("，已失效 {0} 個", gone) if gone else "") + (tr("，無法確認 {0} 個", unknown) if unknown else "")
+        info = (tr("已失效的任務已標示為失敗，請寄件人重新提供連結。\n") if gone else "") + (
+            tr("無法確認的可能是網路或網站暫時有問題，請稍後再試。") if unknown else "")
+        box = QMessageBox(QMessageBox.Warning if gone else QMessageBox.Information, tr("檢查連結狀態"), text, parent=self)
+        box.setInformativeText(info.strip())
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.open()
+
+    def diagnostics(self):
+        """去識別化的診斷資訊：不含連結、檔名、路徑、密碼。"""
+        e, s = self.engine, self.settings
+        tool = extractor.resolve_tool(e.unzip["tool"])
+        count = {}
+        for t in e.tasks:
+            count[t.state] = count.get(t.state, 0) + 1
+        return "\n".join([
+            tr("{0} {1} 診斷資訊（不含連結、檔名、路徑與密碼）", NAME, VERSION), *client.versions(),
+            tr("打包版本：{0}", tr("是") if getattr(sys, 'frozen', False) else tr("否")),
+            tr("同時下載 {0}，重試 {1}，限速 {2}，下載時段 {3}，解壓縮程式 {4}", e.jobs, e.max_retry, tr("有") if e.limit.rate else tr("無"), tr("有") if s.value('window', False, bool) else tr("無"), tool[1] if tool else tr("無")),
+            tr("偵測連結 {0}，直接下載 {1}，螢幕 {2} 個", *(tr("有") if s.value(k, v, bool) else tr("無") for k, v in (("watch", True), ("auto", False))), len(QGuiApplication.screens())),
+            tr("任務：") + (tr("，").join(f"{tr(k)} {v}" for k, v in count.items()) or tr("無")), "", tr("最近的錯誤："), e.client.journal.text(), "", tr("紀錄檔："), log.tail() or tr("無")])
+
+    def show_log_file(self):
+        if not log.folder or not reveal(os.path.realpath(log.folder / "beeget.log")):
+            QMessageBox.information(self, tr("開啟紀錄檔位置"), tr("目前沒有紀錄檔。"))
+
+    def crashed(self):
+        """發生沒有處理到的錯誤：程式通常還能繼續，提醒使用者可以回報。"""
+        self.statusBar().showMessage(tr("發生未預期的錯誤，已經記錄。可以從「說明」選單複製診斷資訊回報"), 60000)
+
+    def copy_diagnostics(self):
+        QGuiApplication.clipboard().setText(self.diagnostics())
+        self.statusBar().showMessage(tr("已複製診斷資訊，可以直接貼到回報內容"), 8000)
+
+    def on_site_changed(self):
+        """每次開啟程式只提醒一次；不擋住其他操作。"""
+        if self.changed_box:
+            return
+        self.changed_box = box = QMessageBox(QMessageBox.Warning, tr("網站可能改版了"), tr("transfer.it 的回應和預期不同"), parent=self)
+        box.setInformativeText(tr("可能是 transfer.it 改版，請更新 {0}。\n如果你在公司或公共網路，也可能是網路攔截了連線，可以換個網路再試。\n\n診斷資訊不含連結、檔名、路徑與密碼，可以附在回報裡。", NAME))
+        copy = box.addButton(tr("複製診斷資訊"), QMessageBox.ActionRole)
+        copy.clicked.connect(self.copy_diagnostics)
+        if updates.REPO:
+            box.addButton(tr("檢查新版本"), QMessageBox.ActionRole).clicked.connect(lambda: self.check_news(True))
+        box.addButton(tr("關閉"), QMessageBox.RejectRole)
+        box.setModal(False)
+        box.show()
+
+    # ---------- 新版本 ----------
+    def auto_news(self):
+        """每天最多自動檢查一次。"""
+        s = self.settings
+        if updates.REPO and s.value("news", True, bool) and time.time() - s.value("news_at", 0.0, float) > 86400:
+            s.setValue("news_at", time.time())
+            self.check_news(False)
+
+    def check_news(self, asked):
+        if self.asking_news:
+            return
+        self.asking_news = True
+
+        def work():
+            try:
+                found = updates.newer(VERSION)
+            except Exception:
+                found = "error"
+            try:
+                self.news.emit(found, asked)
+            except RuntimeError:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_news(self, found, asked):
+        self.asking_news = False
+        if self.quitting:                       # 結束程式之後才查到，視窗已經不在了
+            return
+        if found in ("", "error"):
+            if asked:
+                QMessageBox.information(self, tr("檢查新版本"), tr("目前無法連上 GitHub，請稍後再試。") if found else tr("已經是最新版本（{0}）", VERSION))
+            return
+        if not asked and self.settings.value("news_told", "") == found:     # 同一個版本只主動提醒一次
+            return
+        self.settings.setValue("news_told", found)
+        box = QMessageBox(QMessageBox.Information, tr("有新版本"), tr("{0} {1} 已經推出，你使用的是 {2}", NAME, found, VERSION), parent=self)
+        box.setInformativeText(tr("更新時清單、密碼和設定都會保留。"))
+        box.addButton(tr("開啟下載網頁"), QMessageBox.AcceptRole).clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(updates.WEB + "/releases/latest")))
+        box.addButton(tr("以後再說"), QMessageBox.RejectRole)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.setModal(False)
+        box.show()
+
+    # ---------- 解壓縮 ----------
+    def unzip_now(self):
+        self.engine.x_ended = 0.0               # 使用者要求立即解壓縮，不用等休息結束
+        self.engine.extract([t for t in self.selected() if t.state == DONE])
+
+    def unzip_password(self):
+        sel = [t for t in self.selected() if extractor.volume_of(t.name)]
+        if not sel:
+            return
+        text = ask_secret(self, tr("解壓縮密碼"), tr("{0}\n請輸入解壓縮密碼：", sel[0].name))
+        if text:
+            for t in sel:
+                for o in self.engine.group_of(t):
+                    self.vault.unzip[o.id] = text
+            self.vault.save()
+            self.engine.extract([t for t in sel if t.state == DONE])
+
+    def remove(self):
+        sel = self.selected()
+        part = [t for t in sel if t.state != DONE and there(t.part)]
+        running = any(t.state == RUN or t.x == "run" for t in sel)
+        purge = False
+        if part or running:
+            box = QMessageBox(QMessageBox.Question, tr("移除任務"), tr("要移除選取的 {0} 個任務嗎？", len(sel)), parent=self)
+            keep = box.addButton(tr("只移除"), QMessageBox.AcceptRole)
+            wipe = box.addButton(tr("移除並刪除暫存檔"), QMessageBox.DestructiveRole) if part else None
+            cancel = box.addButton(tr("取消"), QMessageBox.RejectRole)
+            box.setInformativeText(tr("已完成的檔案不會刪除。") + (
+                tr("\n有 {0} 個未完成的暫存檔，共 {1}。保留的話，之後重新加入可以接著下載。", len(part), human(sum(t.done for t in part))) if part else ""))
+            box.setDefaultButton(keep); box.setEscapeButton(cancel)
+            box.exec()
+            if box.clickedButton() is cancel:
+                return
+            purge = wipe is not None and box.clickedButton() is wipe
+        self.take_off(sel, purge)
+
+    def take_off(self, tasks, purge=False, trashed=()):
+        """移除任務，並記住原本的位置，可以復原最近一次。trashed 的檔案已經丟進資源回收筒，復原清單沒有意義。"""
+        if not tasks:
+            return
+        gone = set(tasks)
+        self.removed = [(i, t) for i, t in enumerate(self.engine.tasks) if t in gone and t not in trashed]
+        self.undo_until = time.monotonic() + UNDO_FOR
+        text = tr("已移除 {0} 個任務", len(gone)) + (tr("，{0} 個檔案在資源回收筒", len(trashed)) if trashed else "")
+        self.s_undo.setText(f'{text}　<a href="#" style="color:{color("blue")}">{tr("復原")}</a>' if self.removed else text)
+        self.show_tips()
+        self.engine.remove(tasks, purge)
+
+    def undo(self):
+        places, self.removed = self.removed, []
+        self.s_undo.clear()
+        if places:
+            n = self.engine.restore(places)
+            self.arrange()
+            self.engine.changed.emit()
+            self.statusBar().showMessage(tr("已復原 {0} 個任務", n), 8000)
+
+    def show_guide(self):
+        if self.guide is None:
+            self.guide = GuideDialog(self)
+        self.guide.show(); self.guide.raise_(); self.guide.activateWindow()
+
+    def show_history(self, tab=1):
+        """tab：0 是統計，1 是下載紀錄。"""
+        d = HistoryDialog(self, self.engine, tab)
+        d.exec()
+        d.deleteLater()
+
+    def arrange(self):
+        """分組顯示時，同連結的檔案要排在一起，下載順序才會和畫面一致。"""
+        self.engine.tasks = [t for u in units(self.engine.tasks, self.model.grouped) for t in u]
+
+    def by_expiry(self):
+        us = [sorted(u, key=lambda t: t.order) for u in units(self.engine.tasks, self.model.grouped)]
+        self.engine.tasks = [t for u in sorted(us, key=lambda u: u[0].order) for t in u]
+
+    def move(self, step):
+        """和畫面上看得到的上一個或下一個交換，篩選時也一樣。選到整組就整組移動。"""
+        sel = set(self.selected())
+
+        def swap(rows, seen, chosen):
+            pairs = list(zip(seen, seen[1:]))
+            for a, b in pairs if step < 0 else reversed(pairs):
+                here, other = (b, a) if step < 0 else (a, b)
+                if chosen(rows[here]) and not chosen(rows[other]):
+                    rows[here], rows[other] = rows[other], rows[here]
+
+        def visible(u):
+            return [t for t in u if self.model.shows(t)]
+        us = units(self.engine.tasks, self.model.grouped)
+        for u in us:
+            if not sel.issuperset(visible(u)):      # 只選了組內的一部分：在組內移動
+                swap(u, [i for i, t in enumerate(u) if t in visible(u)], lambda t: t in sel)
+        swap(us, [i for i, u in enumerate(us) if visible(u)], lambda u: sel.issuperset(visible(u)))
+        self.set_order([t for u in us for t in u])
+
+    def move_end(self, front):
+        """移到最前面或最後面。只選了組內的一部分時，組內先排好，整組再一起移動。"""
+        sel = set(self.selected())
+        us = units(self.engine.tasks, self.model.grouped)
+        for u in us:
+            u.sort(key=lambda t: (t in sel) != front)
+        hit, rest = [u for u in us if sel & set(u)], [u for u in us if not sel & set(u)]
+        self.set_order([t for u in (hit + rest if front else rest + hit) for t in u])
+        rows = [i for i, t in enumerate(self.model.rows) if t in sel]
+        if rows:
+            self.view.scrollTo(self.model.index(rows[0], 0))
+
+    def drop_rows(self, row):
+        """拖曳排序：把選取的任務移到第 row 列之前。"""
+        chosen = set(self.selected())
+        for u in units(self.engine.tasks, self.model.grouped):      # 整組移動時，沒有列出來的已完成檔案也跟著走
+            seen = [t for t in u if self.model.shows(t)]
+            if seen and chosen.issuperset(seen):
+                chosen.update(u)
+        after = [x for r in self.model.rows[row:] for x in (r.whole if isinstance(r, Group) else [r]) if x not in chosen]
+        rest = [t for t in self.engine.tasks if t not in chosen]
+        i = rest.index(after[0]) if after else len(rest)
+        self.set_order(rest[:i] + [t for t in self.engine.tasks if t in chosen] + rest[i:])
+
+    def set_order(self, tasks):
+        self.engine.tasks = tasks
+        self.arrange()
+        self.settings.setValue("manual", True)      # 之後新增的任務排在最後，不打亂順序
+        self.engine.changed.emit()
+
+    def sort(self):
+        self.settings.setValue("manual", False)
+        self.by_expiry()
+        self.engine.changed.emit()
+
+    def edit_memo(self):
+        sel = self.selected()
+        if not sel:
+            return
+        text = ask_purpose(self, tr("{0}\n用途（清空就會移除）：", sel[0].name if len(sel) == 1 else tr("套用到選取的 {0} 個檔案", len(sel))),
+                           sel[0].memo, self.engine.purposes())
+        if text is not None:
+            self.set_memo(sel, text)
+
+    def set_memo(self, tasks, text):
+        for t in tasks:
+            t.memo = text                       # 需要下載密碼的還沒有檔案代碼，直接改
+        self.engine.set_purpose([t.id for t in tasks if not t.lock], text)
+
+    def edit_expiry(self):
+        sel = self.selected()
+        if not sel:
+            return
+        d = QDialog(self); d.setWindowTitle(tr("修改到期日"))
+        lay = QVBoxLayout(d); lay.setContentsMargins(18, 16, 18, 16); lay.setSpacing(12)
+        lay.addWidget(QLabel(sel[0].name if len(sel) == 1 else tr("套用到選取的 {0} 個檔案", len(sel))))
+        e = QDateTimeEdit(calendarPopup=True); e.setDisplayFormat("yyyy-MM-dd HH:mm")
+        e.setDateTime(QDateTime.fromSecsSinceEpoch(int(sel[0].expiry or time.time() + 7 * 86400)))
+        lay.addWidget(e)
+        bb = QDialogButtonBox()
+        ok = bb.addButton(tr("確定"), QDialogButtonBox.AcceptRole); ok.setDefault(True)
+        unknown = bb.addButton(tr("設為未知"), QDialogButtonBox.ResetRole)
+        bb.addButton(tr("取消"), QDialogButtonBox.RejectRole)
+        bb.accepted.connect(d.accept); bb.rejected.connect(d.reject); unknown.clicked.connect(lambda: d.done(2))
+        lay.addWidget(bb)
+        r = d.exec()
+        if r:
+            for t in sel:
+                t.expiry = None if r == 2 else e.dateTime().toSecsSinceEpoch()
+                t.warned = urgency(t)
+            if not self.settings.value("manual", False, bool):
+                self.by_expiry()
+            self.engine.changed.emit()
+
+    def open_file(self):
+        t = self.selected()[0]
+        path = t.path if there(t.path) else Path(t.x_dir) if t.x_dir and there(t.x_dir) else None
+        if path is None:
+            QMessageBox.information(self, tr("開啟檔案"), tr("找不到這個檔案，可能已經移動或刪除。"))
+            return
+        if path.suffix.lower() in extractor.RISKY and not path.is_dir():
+            # 有些磁碟格式不支援「來自網路」標記，Windows 不一定會警告，所以自己問
+            q = tr("「{0}」會執行程式或指令，可能傷害電腦。\n只有確定來源可靠，而且已經掃毒時才開啟。要開啟嗎？", path.name)
+            if QMessageBox.warning(self, tr("開啟檔案"), q, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            QMessageBox.information(self, tr("開啟檔案"), tr("Windows 沒有可以開啟這種檔案的程式。"))
+
+    def own_output(self, t, sel):
+        """t 解壓縮出來、可以整個刪除的資料夾或檔案；可能含有其他東西的一律不算。"""
+        if not t.x_own or not t.x_dir or t.x != "ok" or not there(t.x_dir):
+            return None
+        out = Path(os.path.abspath(t.x_dir))
+        inside = lambda p: out == p or out in p.parents
+        keep = [Path(os.path.abspath(p)) for p in (t.folder, t.path.parent, self.engine.unzip["folder"], self.settings.value("folder", default_folder()), Path.home()) if p]
+        others = [o for o in self.engine.tasks if o not in sel]
+        if any(inside(p) for p in keep) or any(inside(Path(os.path.abspath(p))) for o in others for p in (o.path, o.x_dir) if p):
+            return None
+        return out
+
+    def erase(self):
+        """從清單移除，檔案移到資源回收筒。"""
+        sel = self.selected()
+        files = [t for t in sel if t.state == DONE and there(t.path)]
+        outs = list(dict.fromkeys(p for t in sel if (p := self.own_output(t, sel))))
+        part = [t for t in sel if t.state != DONE and there(t.part)]
+        if not files and not outs and not part:
+            return self.remove()
+        box = QMessageBox(QMessageBox.Warning, tr("移除並刪除檔案"), tr("要移除選取的 {0} 個任務，並刪除檔案嗎？", len(sel)), parent=self)
+        info = []
+        if files:
+            info.append(tr("{0} 個已下載的檔案，共 {1}，會移到資源回收筒。", len(files), human(sum(t.size for t in files))))
+        if part:
+            info.append(tr("{0} 個未完成的暫存檔會直接刪除。", len(part)))
+        box.setInformativeText("\n".join(info))
+        also = None
+        if outs:
+            also = QCheckBox(tr("解壓縮出來的 {0} 個項目也一起移到資源回收筒", len(outs)))
+            also.setToolTip("\n".join(str(p) for p in outs[:10]))
+            box.setCheckBox(also)
+        go = box.addButton(tr("移除並刪除"), QMessageBox.DestructiveRole)
+        cancel = box.addButton(tr("取消"), QMessageBox.RejectRole)
+        box.setDefaultButton(cancel); box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is not go:
+            return
+        # 對話框開著的時候可能下載完成，或開始解壓縮，所以重新確認
+        bad, stay = [], {t for t in sel if t.x == "run"}
+        bad += [f"{t.name}　{tr('正在解壓縮')}" for t in stay]
+        sel = [t for t in sel if t in self.engine.tasks]
+        files = [t for t in sel if t.state == DONE and there(t.path) and t not in stay]
+        outs = [p for p in outs if any(self.own_output(t, sel) == p for t in sel if t not in stay)]
+        trashed = set()
+        for t in files:
+            try:
+                trash(t.path)
+                trashed.add(t)
+            except OSError as e:
+                bad.append(f"{t.name}　{e.strerror or e}")
+                stay.add(t)
+        for p in outs if also and also.isChecked() else []:
+            try:
+                trash(p)
+            except OSError as e:
+                bad.append(f"{p.name}　{e.strerror or e}")
+        for t in files:                         # 這個連結的資料夾空了就一起收掉；不是空的，系統不會刪
+            p = t.path.parent
+            while t not in stay and p != Path(t.folder) and Path(t.folder) in p.parents:
+                try:
+                    p.rmdir()
+                except OSError:
+                    break
+                p = p.parent
+        self.engine._free.clear()
+        self.take_off([t for t in sel if t not in stay], True, trashed)
+        if bad:
+            QMessageBox.warning(self, tr("移除並刪除檔案"), tr("有 {0} 個項目沒有刪除，可能正在使用，或磁碟沒有資源回收筒：\n\n{1}", len(bad), "\n".join(bad[:8])))
+
+    def import_links(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr("從文字檔匯入連結"), "", tr("文字檔 (*.txt *.csv *.md);;所有檔案 (*)"))
+        if not path:
+            return
+        try:
+            found = take_links(read_text(path), notes=True)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, tr("匯入連結"), tr("無法讀取這個檔案：{0}", e))
+            return
+        if not found:
+            QMessageBox.information(self, tr("匯入連結"), tr("這個檔案裡沒有 transfer.it 連結。"))
+            return
+        new = self.new_only(found)
+        d = self.open_adder()
+        d.add_pairs(new)
+        self.tell_known(d, found, new)
+
+    def export_links(self):
+        """匯出選取的（沒有選取就是全部）任務的連結。"""
+        by = {}
+        for t in self.targets():
+            by.setdefault(t.link, []).append(t)
+        pw = {link: next((p for t in ts for p in self.passwords_for(t)[0]), "") for link, ts in by.items()}
+        box = QMessageBox(QMessageBox.Question, tr("匯出連結"), tr("要匯出 {0} 個連結嗎？", len(by)), parent=self)
+        box.setInformativeText(tr("會存成文字檔，可以在另一台電腦用「從文字檔匯入連結」加入。拿到檔案的人都能下載這些內容。"))
+        also = QCheckBox(tr("包含解壓縮密碼（沒有加密，任何人都看得到）"))
+        if any(pw.values()):
+            box.setCheckBox(also)
+        go = box.addButton(tr("匯出…"), QMessageBox.AcceptRole)
+        cancel = box.addButton(tr("取消"), QMessageBox.RejectRole)
+        box.setDefaultButton(go); box.setEscapeButton(cancel)
+        box.exec()
+        if box.clickedButton() is not go:
+            return
+        lines = [tr("# BeeGet 匯出的連結，{0:%Y-%m-%d}。# 開頭的是說明，匯入時會略過", datetime.now())]
+        for link, ts in by.items():
+            about = " ".join(with_memo(group_title(ts[0]) if not ts[0].lock else "", next((t.memo for t in ts if t.memo), "")).split())
+            lines += ["", f"# {about}" if about else "#", link]
+            if also.isChecked() and pw[link]:
+                if re.search(r"\s", pw[link]):
+                    lines[-1] += f" | {pw[link]}"
+                else:
+                    lines.append(tr("解壓縮密碼：{0}", pw[link]))
+        self.save_text(tr("BeeGet 連結") + f"_{date.today()}.txt", tr("文字檔 (*.txt)"), "\n".join(lines) + "\n")
+
+    def save_text(self, name, kind, text, parent=None):
+        """選擇位置並存檔。加上 BOM，記事本和 Excel 才不會變成亂碼。"""
+        start = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+        path, _ = QFileDialog.getSaveFileName(parent or self, tr("儲存"), os.path.join(start, name), kind)
+        if not path:
+            return False
+        try:
+            Path(path).write_text(text, encoding="utf-8-sig", newline="\r\n")
+        except OSError as e:
+            QMessageBox.warning(parent or self, tr("儲存"), tr("無法寫入檔案：{0}", e.strerror or e))
+            return False
+        reveal(Path(path))
+        return True
+
+    def open_folder(self):
+        """選取的檔案在檔案總管中標示出來；已解壓縮的開啟解開後的資料夾。"""
+        sel = self.selected()
+        if not sel:
+            path = Path(self.settings.value("folder", default_folder()))
+        elif sel[0].x_dir and there(sel[0].x_dir):
+            path = Path(sel[0].x_dir)
+        else:
+            path = sel[0].path if there(sel[0].path) or sel[0].path.parent.is_dir() else Path(sel[0].folder)
+        if path.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        elif not reveal(path):
+            QMessageBox.information(self, app_title(), tr("資料夾還不存在：\n{0}", path))
+
+    def copy_link(self):
+        QGuiApplication.clipboard().setText("\n".join(dict.fromkeys(t.link for t in self.selected())))
+
+    def cancel_schedule(self):
+        """取消選取任務的定時；沒選就全部取消。"""
+        for t in self.targets():
+            if t.start_at:
+                t.start_at, t.held = None, True
+                t.say(tr("已取消定時開始"))
+        self.engine.changed.emit()
+        self.on_second()
+
+    def menu(self, pos):
+        if self.selected():
+            m = QMenu(self)
+            m.addActions([self.a_start, self.a_pause, self.a_del, self.a_erase]); m.addSeparator()
+            m.addAction(self.a_key); m.addSeparator()        # 一直顯示，不需要密碼時是灰色，才找得到
+            m.addActions([self.a_memo, self.a_top, self.a_up, self.a_down, self.a_bottom, self.a_sort, self.a_exp, self.a_unplan]); m.addSeparator()
+            m.addActions([self.a_unzip, self.a_unzip_pw, self.a_stop_x]); m.addSeparator()
+            m.addActions([self.a_run, self.a_open, self.a_check, self.a_copy])
+            m.exec(self.view.viewport().mapToGlobal(pos))
+
+    def help(self):
+        if self.how is None:
+            self.how = HelpDialog(self)
+        self.how.show(); self.how.raise_(); self.how.activateWindow()
+
+    def about(self):
+        QMessageBox.about(self, tr("關於 {0}", NAME),
+            tr("<b>{0} {1}</b><br>transfer.it 下載工具<br><br>", NAME, VERSION)
+            + (f'<a href="{updates.WEB}">{updates.WEB}</a><br><br>' if updates.REPO else "")
+            + tr("使用 PySide6、httpx、PyCryptodome 與 transferit-py。<br>本工具與 transfer.it、MEGA 沒有任何關係。"))
+
+    def dragEnterEvent(self, e):
+        if LINK.search(e.mimeData().text()):
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        text = e.mimeData().text()
+        e.acceptProposedAction()
+        QTimer.singleShot(0, lambda: self.add(text))
+
+    def closeEvent(self, e):
+        if not self.quitting:
+            e.ignore()
+            if self.tray and self.settings.value("to_tray", True, bool):
+                self.hide()
+                if not self.settings.value("tray_hint", False, bool):
+                    self.settings.setValue("tray_hint", True)
+                    self.pop(app_title(), tr("程式仍在右下角執行。要結束請在圖示上按右鍵。"))
+            else:
+                QTimer.singleShot(0, self.quit)
+            return
+        self.timer.stop()
+        QGuiApplication.clipboard().dataChanged.disconnect(self.on_clipboard)
+        self.settings.setValue("geometry", self.saveGeometry())
+        self.save_layout()
+        self.settings.setValue("jobs", self.jobs.value())
+        self.settings.setValue("closed", sorted(self.model.closed & {t.link for t in self.engine.tasks}))
+        self.toast.stop(); self.toast.deleteLater()
+        self.engine.shutdown()
+        if self.adder:
+            self.adder.remember()
+            self.adder.hide(); self.adder.deleteLater()
+        if self.tray:
+            self.tray.hide()
+        e.accept()
+        self.on_quit()
+
+
+DATA_FILES = ("settings.ini", "tasks.json", "history.json", "stats.json", "passwords.dat")
+
+
+def program_folder():
+    return Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+
+
+def writable(folder):
+    try:
+        test = folder / f".write-{uuid.uuid4().hex}"
+        test.write_bytes(b"")
+        test.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def adopt(data, state):
+    """程式資料夾還沒有資料時，沿用上次使用的位置；回傳來源，沒有就回傳 None。
+
+    state 是 %LOCALAPPDATA%\\BeeGet，放單一執行的鎖定檔，和 location.txt（記錄上次的資料位置）。
+    早期的資料也放在那裡，搬過來之後刪除；從別的程式資料夾則只複製，原本的保留。
+    """
+    note = state / "location.txt"
+    try:
+        last = Path(note.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        last = state
+    source = None
+    if data != state and not any((data / f).exists() for f in DATA_FILES):
+        source = next((p for p in (last, state) if p.is_absolute() and p != data and any((p / f).is_file() for f in DATA_FILES)), None)
+    if source:
+        files = [f for f in DATA_FILES if (source / f).is_file()]
+        try:
+            for f in files:
+                shutil.copy2(source / f, data / f)
+        except OSError:                     # 沒有全部複製成功就還原，下次再試
+            for f in files:
+                (data / f).unlink(missing_ok=True)
+            return None
+        for f in files if source == state else ():
+            try:
+                (state / f).unlink()
+            except OSError:
+                pass                        # 沒刪掉也沒關係，之後以程式資料夾的為準
+    try:
+        note.write_text(str(data), encoding="utf-8")
+    except OSError:
+        pass
+    return source
+
+
+def open_settings(data):
+    return QSettings(str(data / "settings.ini"), QSettings.IniFormat)
+
+
+def registry(name):
+    """舊版把選項存在登錄檔。"""
+    s = QSettings(name, name)
+    s.setFallbacksEnabled(False)
+    return s
+
+
+def migrate(data, settings, stored=registry, state=None):
+    """沿用舊版的清單、密碼與選項。
+
+    早期的選項存在登錄檔，搬到 settings.ini 成功後才刪除登錄檔那一份。
+    更早的名稱（OLD_NAMES）只複製不刪除，而且仍是舊預設值的選項改用新的預設。
+    """
+    before = stored(NAME)
+    if before.allKeys() and not settings.allKeys():
+        for key in before.allKeys():
+            settings.setValue(key, before.value(key))
+        settings.sync()
+        if settings.status() == QSettings.NoError:
+            before.clear()
+    for name in OLD_NAMES:
+        old = (state or data).with_name(name)
+        if old.is_dir() and not (data / "tasks.json").exists():
+            for f in ("tasks.json", "passwords.dat", "history.json", "stats.json"):
+                if (old / f).exists():
+                    shutil.copy2(old / f, data / f)
+        before = stored(name)
+        if before.allKeys() and not settings.allKeys():
+            copy_settings(before, settings)
+
+
+def copy_settings(before, new):
+    for key in before.allKeys():
+        value = before.value(key)
+        if key in OLD_DEFAULTS and str(value) == str(OLD_DEFAULTS[key]):
+            continue
+        if key == "folder" and os.path.normcase(str(value)) == os.path.normcase(str(Path.home() / "Downloads")):
+            continue
+        new.setValue(key, value)
+
+
+class Single:
+    """同一位使用者只開一個程式；重複開啟時叫出原本的視窗。"""
+
+    def __init__(self, data):
+        self.name = f"{NAME}-{uuid.uuid5(uuid.NAMESPACE_URL, str(data).lower()).hex}"
+        self.lock = QLockFile(str(data / "app.lock"))
+        self.server = None
+
+    def first(self):
+        return self.lock.tryLock(200)
+
+    def wake_other(self):
+        """通知已在執行的程式；成功回傳 True。"""
+        if os.name == "nt":
+            ctypes.windll.user32.AllowSetForegroundWindow(-1)       # 允許對方把視窗帶到最前面
+        s = QLocalSocket()
+        s.connectToServer(self.name)
+        if not s.waitForConnected(1500):
+            return False
+        s.write(b"show")
+        s.waitForBytesWritten(1000)
+        s.disconnectFromServer()
+        return True
+
+    def listen(self, slot):
+        QLocalServer.removeServer(self.name)
+        self.server = QLocalServer()
+        self.server.setSocketOptions(QLocalServer.UserAccessOption)
+
+        def come():
+            while c := self.server.nextPendingConnection():
+                c.disconnected.connect(c.deleteLater)
+                slot()
+        self.server.newConnection.connect(come)
+        return self.server.listen(self.name)
+
+
+def make_app(look="light"):
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName(NAME)
+    app.setStyle("Fusion")
+    f = QFont()
+    names = ["Microsoft JhengHei UI", "Noto Sans CJK TC"]
+    f.setFamilies(names if lang.now == "zh" else ["Segoe UI", *names])
+    f.setPointSize(10)
+    app.setFont(f)
+    theme.apply(app, look)
+    qt = QTranslator(app)       # 「是／否」等內建按鈕顯示中文
+    if lang.now == "zh" and qt.load("qtbase_zh_TW", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+        app.installTranslator(qt)
+    return app
+
+
+if __name__ == "__main__":
+    QApplication.setApplicationName(NAME)       # 決定資料夾名稱，要在讀取設定之前
+    state = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))
+    state.mkdir(parents=True, exist_ok=True)
+    data = program_folder()
+    if not writable(data):          # 放在 Program Files 等唯讀位置時，改用使用者自己的資料夾
+        data = state
+    auto = "--startup" in sys.argv      # 由 Windows 開機時啟動
+    single = Single(state)
+    first = single.first()          # 避免兩個視窗同時寫同一批檔案
+    if first:                       # 第二個程式只負責叫出原本的視窗，不寫紀錄檔
+        log.start(state / "logs")
+        log.catch()
+        log.event(f"start {VERSION}")
+    source = adopt(data, state) if first else None
+    prefs = open_settings(data)
+    fresh = False
+    if first:
+        migrate(data, prefs, state=state)
+        fresh = not prefs.allKeys() and not (data / "tasks.json").exists()
+    lang.use(prefs.value("lang", "auto"))
+    if os.name == "nt" and not getattr(sys, "frozen", False):       # 用 run.bat 執行時，工作列顯示 BeeGet 而不是 Python
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(NAME)
+    app = make_app(prefs.value("theme", "auto"))
+    if not first:
+        if auto:                    # 開機自動啟動時已經有一個在執行，不用叫出視窗
+            sys.exit(0)
+        if not single.wake_other():
+            QMessageBox.information(None, app_title(), tr("程式已經在執行中，請切換到原本的視窗。"))
+        sys.exit(0)
+    if os.name == "nt":             # 讓安裝程式知道 BeeGet 正在執行，先請使用者關閉再更新
+        mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "BeeGetRunning")
+    app.setQuitOnLastWindowClosed(False)
+    if fresh and not auto:
+        Welcome(prefs).exec()
+    w = MainWindow(Engine(data / "tasks.json"), prefs, Vault(data / "passwords.dat"))
+    w.on_quit = lambda: (log.event("exit"), app.quit())
+    log.on_crash = w.crashed
+    single.listen(w.to_front)
+    app.commitDataRequest.connect(lambda _: w.end_session())
+    system.refresh_startup()
+    if not (auto and w.tray and prefs.value("start_hidden", True, bool)):
+        w.show()
+    if source:
+        w.statusBar().showMessage(tr("已沿用原本的清單和設定：{0}", source), 20000)
+    sys.exit(app.exec())

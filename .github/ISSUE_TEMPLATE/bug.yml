@@ -1,0 +1,38 @@
+name: 回報問題 / Bug report
+description: 程式無法使用或結果不正確 / Something does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **請不要貼上 transfer.it 連結、密碼或 `tasks.json`。** 這裡的內容所有人都看得到。
+        **Do not post transfer.it links, passwords or `tasks.json`.** Everything here is public.
+  - type: textarea
+    id: what
+    attributes:
+      label: 發生什麼事？ / What happened?
+      description: 你做了什麼、預期結果和實際結果 / What you did, what you expected and what you got
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 診斷資訊 / Diagnostics
+      description: 程式選單「說明 → 複製診斷資訊」，貼在這裡（不含連結、檔名、路徑與密碼） / Help → Copy diagnostics (no links, file names, paths or passwords)
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: build
+    attributes:
+      label: 使用的版本 / How you run it
+      options: [安裝檔 / setup.exe, 免安裝版 / portable.zip, run.bat]
+    validations:
+      required: true
+  - type: checkboxes
+    id: safe
+    attributes:
+      label: 送出前確認 / Before you submit
+      options:
+        - label: 內容和截圖都沒有連結或密碼 / My text and screenshots contain no links or passwords
+          required: true
