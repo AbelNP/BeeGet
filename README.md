@@ -125,7 +125,7 @@ python -m pytest tests
 
 雙擊 `build_exe.bat` 可以在自己的電腦打包，結果在 `dist` 資料夾；要做安裝檔需要先安裝 [Inno Setup](https://jrsoftware.org/isinfo.php)。
 
-推送 `v` 開頭的標籤時，GitHub 會先測試，通過才打包並建立草稿 Release。
+在 Actions 的 build 按「Run workflow」時，GitHub 會先測試，通過才打包並建立草稿 Release；按下 Publish 才會公開並建立標籤。
 
 介面文字以中文撰寫，英文在 `lang.py`，漏翻時測試不會通過。
 

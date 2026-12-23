@@ -125,7 +125,7 @@ python -m pytest tests
 
 Double-click `build_exe.bat` to package it yourself; the result is in `dist`. The installer also needs [Inno Setup](https://jrsoftware.org/isinfo.php).
 
-Pushing a tag that starts with `v` runs the tests, then packages the app and creates a draft release if they pass.
+Click **Run workflow** for the build workflow in Actions to run the tests, then package the app and create a draft release if they pass. Clicking **Publish** makes it public and creates the tag.
 
 Interface text is written in Chinese, with English in `lang.py`. The tests fail if a translation is missing.
 
