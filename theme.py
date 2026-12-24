@@ -4,10 +4,11 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from PySide6.QtCore import QPointF, QRectF, QStandardPaths, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygonF
-from PySide6.QtWidgets import QAbstractButton
+from shiboken6 import isValid
 
 import log
 
@@ -31,7 +32,7 @@ DARK = {
 }
 now = dict(LIGHT)
 made = {}                       # 畫好的圖示 {(圖形, 顏色名稱): QIcon}；換外觀時清掉
-kinds = {}                      # {圖示的 cacheKey: (圖形, 顏色名稱)}，換外觀時才知道要重畫成什麼
+follow = WeakKeyDictionary()    # {元件: {設定方式: 內容}}，換外觀時要一起換的；元件消失就自動移除
 
 QSS = """
 QMainWindow, QDialog, QMessageBox { background: @back; }
@@ -175,18 +176,31 @@ def apply(app, mode):
 
 def tint(widget, tone):
     """設定文字顏色並記住顏色名稱，換外觀時才能一起換。tone 空白表示一般顏色。"""
-    widget.setProperty("tone", tone)
     widget.setStyleSheet(f"color:{c(tone)}" if tone else "")
+    _follow(widget, tint, tone)
 
 
-def refresh(widgets):
-    """換外觀後，更新已經開著的視窗：tint 設定的文字顏色，以及按鈕和輸入框裡的圖示。"""
-    for w in widgets:
-        if tone := w.property("tone"):
-            tint(w, tone)
-        for x in (*w.actions(), *([w] if isinstance(w, QAbstractButton) else [])):
-            if (kind := kinds.get(x.icon().cacheKey())) and kind[0] != "app":
-                x.setIcon(icon(*kind))
+def put_icon(target, kind, color="icon"):
+    """設定按鈕或動作的圖示，換外觀時會一起換。"""
+    target.setIcon(icon(kind, color))
+    _follow(target, put_icon, kind, color)
+
+
+def _follow(target, how, *args):
+    follow.setdefault(target, {})[how] = args
+
+
+def refresh():
+    """換外觀後，更新 tint 和 put_icon 設定過、而且還在的元件。
+
+    只處理自己記下的元件。不能用 QApplication.allWidgets()：它會連 Qt 內部正在刪除的元件一起取出，可能讓程式當掉。
+    """
+    for target, looks in list(follow.items()):
+        if isValid(target):
+            for how, args in list(looks.items()):
+                how(target, *args)
+        else:
+            follow.pop(target, None)
 
 
 def icon(kind, color="icon"):
@@ -194,7 +208,6 @@ def icon(kind, color="icon"):
     key = (kind, color)
     if key not in made:
         made[key] = _draw(kind, color)
-        kinds[made[key].cacheKey()] = key
     return made[key]
 
 

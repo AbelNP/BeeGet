@@ -768,7 +768,7 @@ def clean_purpose(text):
 
 def recall(edit, items, tip):
     """在輸入框右邊加上箭頭，按下去可以選以前用過的內容。"""
-    a = edit.addAction(icon("open", "gray"), QLineEdit.TrailingPosition)
+    a = edit.addAction(icon("open", "gray"), QLineEdit.TrailingPosition); theme.put_icon(a, "open", "gray")
     a.setToolTip(tip)
 
     def show():
@@ -789,7 +789,7 @@ def ask_secret(parent, title, label):
     d.setWindowTitle(title); d.setLabelText(label); d.setTextEchoMode(QLineEdit.Password)
     d.setOkButtonText(tr("確定")); d.setCancelButtonText(tr("取消"))
     edit = d.findChild(QLineEdit)
-    eye = edit.addAction(icon("eye"), QLineEdit.TrailingPosition)
+    eye = edit.addAction(icon("eye"), QLineEdit.TrailingPosition); theme.put_icon(eye, "eye")
     eye.setToolTip(tr("顯示或隱藏密碼")); eye.setCheckable(True)
     eye.toggled.connect(lambda on: edit.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
     ok = d.exec() == QDialog.Accepted
@@ -1826,7 +1826,7 @@ class OptionsDialog(QDialog):
             self.tabs.setCurrentIndex(0)
         self.tabs.tabBar().setVisible(on)
         self.tabs.setStyleSheet("" if on else "QTabWidget::pane { top: 0; }")      # 沒有分頁標籤時，上方的框線才看得到
-        self.b_more.setIcon(icon("shut" if on else "closed"))
+        theme.put_icon(self.b_more, "shut" if on else "closed")
         self.b_more.setText(tr("精簡設定") if on else tr("進階設定"))
         self.mark()
         self.b_more.setToolTip(tr("只顯示常用的設定") if on else tr("顯示全部設定"))
@@ -2945,7 +2945,7 @@ class MainWindow(QMainWindow):
         self.graph.update()
         if self.adder:
             self.adder.retheme()
-        theme.refresh(QApplication.allWidgets())        # 開著的選項、選檔等視窗
+        theme.refresh()                         # 開著的選項、選檔等視窗
 
     def use_theme(self):
         theme.apply(QApplication.instance(), self.settings.value("theme", "auto"))

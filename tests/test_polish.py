@@ -95,7 +95,7 @@ def test_open_dialogs_follow_theme(window):
     window.engine.tasks = [task("a.zip")]
     o, p, wl = M.OptionsDialog(window, s, window.vault), M.PickDialog(window, window.engine.tasks, lambda t: (0, 0, ""), 0), M.Welcome(s)
     labels = [o.tool_state, p.space, wl.tool]
-    tones = [x.property("tone") for x in labels]
+    tones = [theme.follow[x][theme.tint][0] for x in labels]
     assert all(tones)
     before = o.b_more.icon().cacheKey()
     s.setValue("theme", "dark"); window.use_theme()
@@ -103,6 +103,9 @@ def test_open_dialogs_follow_theme(window):
     assert o.b_more.icon().cacheKey() not in (before, 0)
     for d in (o, p, wl):
         d.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    s.setValue("theme", "light"); window.use_theme()        # 視窗已經刪除，不能再碰
+    assert not any(x in theme.follow for x in labels)
 
 
 def test_works_without_mark_images(window, monkeypatch, tmp_path):
