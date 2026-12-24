@@ -4,7 +4,7 @@ import time
 import weakref
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSettings
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSettings, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox
@@ -176,3 +176,42 @@ def test_status_text_is_readable():
                 for area in (tag, under):
                     a, b = sorted((light(front), light(area)), reverse=True)
                     assert (a + .05) / (b + .05) >= 4.5, (name, back)
+
+
+def test_expiry_is_short_but_never_ambiguous(window):
+    now = time.time()
+    soon, far, gone = (task("a", expiry=now + d * 86400 + 60) for d in (9, 400, -400))
+    for t, year in ((soon, False), (far, True), (gone, False)):
+        date = time.strftime("%Y-%m-%d", time.localtime(t.expiry))
+        assert (date[:5] in M.expiry_text(t)) is year and date[5:] in M.expiry_text(t) and M.expiry_text(t, True).startswith(date + "（")
+    assert "剩 9 天" in M.expiry_text(soon) and "已過期" in M.expiry_text(gone)
+    window.engine.tasks = [far, task("b")]; m = window.model; m.grouped = False; m.refresh()
+    tips = [m.data(m.index(r, 5), Qt.ToolTipRole) for r in (0, 1)]
+    assert "剩 400 天" in tips[0] and tips[1] == "按兩下可修改到期日"
+
+
+def widths(w):
+    return [w.view.columnWidth(c) for c in range(1, 7)]
+
+
+def test_file_names_get_the_most_room(window):
+    window.engine.tasks = [task("a.zip")]; window.engine.changed.emit()
+    window.resize(1080, 640); window.show(); QApplication.processEvents()
+    assert window.view.columnWidth(0) >= 230 and not window.view.horizontalScrollBar().maximum()
+    window.resize(860, 640); QApplication.processEvents()
+    assert window.view.columnWidth(0) >= 150
+    window.resize(1080, 640); QApplication.processEvents()
+    assert widths(window) == [window.WIDTHS[c] for c in range(1, 7)]
+
+
+def test_old_widths_move_to_new_defaults(window):
+    window.engine.tasks = [task("a.zip")]; window.engine.changed.emit()
+    window.resize(1080, 640); window.show(); QApplication.processEvents()
+    s, new = window.settings, [window.WIDTHS[c] for c in range(1, 7)]
+    s.remove("columns_new"); s.setValue("columns", ["84", "136", "200", "86", "160", "186", "177"])
+    window.load_layout(); QApplication.processEvents()
+    assert widths(window) == [*new[:2], 200, *new[3:]]          # 自己調過的速度欄保留
+    window.view.setColumnWidth(1, 84); side = window.split.sizes()[0]
+    for _ in range(5):                                          # 換過之後，設成舊的數字也要記得；反覆開關不會越變越窄
+        window.save_layout(); window.load_layout(); QApplication.processEvents()
+    assert widths(window)[0] == 84 and abs(window.split.sizes()[0] - side) <= 5

@@ -25,7 +25,7 @@ EN = {
     # ---- 清單
     "檔案名稱": "File name", "大小": "Size", "進度": "Progress", "速度": "Speed", "剩餘時間": "Time left", "到期日": "Expires", "狀態": "Status",
     "未知（{0:%m-%d} 上傳）": "Unknown (up {0:%m-%d})", "未知": "Unknown", "已過期": "expired", "不到 1 天": "<1 day left",
-    "剩 {0} 天": "{0} days left", "{0:%Y-%m-%d}（{1}）": "{0:%m-%d} ({1})",
+    "剩 {0} 天": "{0} days left", "{0:%m-%d}（{1}）": "{0:%m-%d} ({1})", "{0:%Y-%m-%d}（{1}）": "{0:%Y-%m-%d} ({1})",
     "{0} － transfer.it 下載工具": "{0} - transfer.it downloader", "{0}（{1} 個檔案）": "{0} ({1} files)",
     "{0}\n{1}\n按兩下可以收合或展開": "{0}\n{1}\nDouble-click to collapse or expand",
     "按兩下可修改到期日": "Double-click to change the expiry date", "{0}\n{1}\n儲存到：{2}": "{0}\n{1}\nSaved to: {2}",

@@ -205,13 +205,17 @@ def reveal(path):
     return folder.is_dir() and QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
 
-def expiry_text(t):
+def expiry_text(t, full=False):
+    """到期日。清單上不顯示年份，檔名才有空間；很久以後的日期只顯示年月日。full：完整內容，用在提示。"""
     ts = t.expiry
     if not ts:
         return tr("未知（{0:%m-%d} 上傳）", datetime.fromtimestamp(t.uploaded)) if t.uploaded and not t.lock else tr("未知")
     days = (ts - time.time()) / 86400
     left = tr("已過期") if days < 0 else tr("不到 1 天") if days < 1 else tr("剩 {0} 天", int(days))
-    return tr("{0:%Y-%m-%d}（{1}）", datetime.fromtimestamp(ts), left)
+    when = datetime.fromtimestamp(ts)
+    if full:
+        return tr("{0:%Y-%m-%d}（{1}）", when, left)
+    return f"{when:%Y-%m-%d}" if days >= 300 else tr("{0:%m-%d}（{1}）", when, left)
 
 
 def is_over(t):
@@ -495,7 +499,9 @@ class TaskModel(QAbstractTableModel):
                 return tr("按「輸入密碼」，輸入後就會讀取檔案")
             if c == 6 and t.why:
                 return t.why
-            return tr("按兩下可修改到期日") if c == 5 else tr("{0}\n{1}\n儲存到：{2}", t.name, t.link, t.path.parent) + self.said_by(t)
+            if c == 5:
+                return (expiry_text(t, True) + "\n" if t.expiry else "") + tr("按兩下可修改到期日")
+            return tr("{0}\n{1}\n儲存到：{2}", t.name, t.link, t.path.parent) + self.said_by(t)
 
     def look(self, r):
         """這一列畫面上看得到的全部內容；和上次相同就不用重畫。"""
@@ -2466,6 +2472,7 @@ class Welcome(QDialog):
 class MainWindow(QMainWindow):
     news = Signal(str, bool)            # (新版本或空字串、「error」, 是否由使用者按的)
     SIZE = QSize(1080, 640)             # 預設大小
+    WIDTHS = {1: 78, 2: 108, 3: 78, 4: 74, 5: 140, 6: 180, "side": 150}     # 預設欄寬，剛好放得下內容，其餘都留給檔名
     FILTERS = [("未完成", None, "list"), (RUN, RUN, "play"), (WAIT, WAIT, "clock"),
                (PAUSE, PAUSE, "pause"), (DONE, DONE, "check"), (FAIL, FAIL, "fail"), (X_FAIL, X_FAIL, "zipfail")]
 
@@ -2733,8 +2740,8 @@ class MainWindow(QMainWindow):
         h = v.horizontalHeader()
         h.setHighlightSections(False); h.setMinimumSectionSize(60)
         h.setSectionResizeMode(0, QHeaderView.Stretch)
-        for c, w in ((1, 84), (2, 136), (3, 88), (4, 86), (5, 160), (6, 186)):
-            v.setColumnWidth(c, w)
+        for c in range(1, 7):
+            v.setColumnWidth(c, self.WIDTHS[c])
         v.selectionModel().selectionChanged.connect(lambda *_: self.refresh())
         self.tree.setCurrentItem(self.tree.topLevelItem(0))
         self.tree.currentItemChanged.connect(
@@ -2786,7 +2793,7 @@ class MainWindow(QMainWindow):
         self.log.setVisible(self.details)
         self.split = main = QSplitter(childrenCollapsible=False)
         main.addWidget(self.tree); main.addWidget(right)
-        main.setStretchFactor(1, 1); main.setSizes([180, 980])
+        main.setStretchFactor(1, 1); main.setSizes([self.WIDTHS["side"], 980])
         root = QWidget(); lay = QVBoxLayout(root); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(0)
         inner = QWidget(); il = QVBoxLayout(inner); il.setContentsMargins(8, 8, 8, 8); il.addWidget(main)
         lay.addWidget(inner, 1)
@@ -2865,7 +2872,7 @@ class MainWindow(QMainWindow):
             self.s_disk.setVisible(not self.narrow)      # 讓位給剩餘時間；空間不足時仍會另外提示
             if self.narrow:
                 self.wide = self.widths()
-                self.set_widths({2: 116, 5: 150, "side": 150})
+                self.set_widths({"side": self.WIDTHS["side"]})
             else:
                 self.set_widths(self.wide)
 
@@ -2883,7 +2890,7 @@ class MainWindow(QMainWindow):
         for c, w in widths.items():
             if c != "side":
                 self.view.setColumnWidth(c, w)
-        side = widths.get("side", 180)
+        side = widths.get("side", self.WIDTHS["side"])
         self.split.setSizes([side, max(1, self.width() - side)])
 
     def load_layout(self):
@@ -2895,8 +2902,9 @@ class MainWindow(QMainWindow):
             return
         if len(cols) == 7 and all(40 <= x <= 1200 for x in cols):
             widths = {**dict(enumerate(cols[:6], 1)), "side": cols[6]}
-            if widths[6] == 128:            # 舊版的預設寬度，放不下「重試」按鈕
-                widths[6] = 186
+            if not self.settings.contains("columns_new"):       # 以前存的：沒調整過的欄換成新的預設寬度
+                old = {1: (84,), 2: (136, 116), 3: (88,), 4: (86,), 5: (160, 150), 6: (186, 128), "side": range(140, 186)}
+                widths = {k: self.WIDTHS[k] if w in old[k] else w for k, w in widths.items()}
             if self.narrow:
                 self.wide = widths
             else:
@@ -2906,8 +2914,9 @@ class MainWindow(QMainWindow):
             self.vsplit.setSizes(split)
 
     def save_layout(self):
-        now = {**{1: 84, 2: 136, 3: 88, 4: 86, 5: 160, 6: 186}, **self.wide, **({} if self.narrow else self.widths())}
+        now = {**self.WIDTHS, **self.wide, **({} if self.narrow else self.widths())}
         self.settings.setValue("columns", [str(now[k]) for k in (1, 2, 3, 4, 5, 6, "side")])
+        self.settings.setValue("columns_new", True)
         self.settings.setValue("messages", [str(x) for x in (self.log_sizes if self.log.isHidden() else self.vsplit.sizes())])
 
     def showEvent(self, e):
