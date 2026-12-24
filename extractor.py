@@ -17,6 +17,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
+import log
 from lang import tr
 
 RESERVE = 1024**3              # 磁碟至少保留 1 GB
@@ -527,6 +528,41 @@ def _spread(src, parent, clash, backup, keep, info=None):
     return done[0][1] if len(done) == 1 else parent
 
 
+def zip_disks(path):
+    """分割的 zip 共有幾個檔案（.zip 加上 .z01、.z02…），記錄在 .zip 的最後面；讀不到時為 None。"""
+    try:
+        with open(long_path(path), "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 65557))            # 結尾記錄 22 個位元組，加上最長的註解
+            tail = f.read()
+    except OSError as e:
+        log.error("read zip end", e)
+        return None
+    i = tail.rfind(b"PK\5\6")
+    disk = int.from_bytes(tail[i + 4:i + 6], "little") if 0 <= i <= len(tail) - 22 else 0xFFFF
+    return disk + 1 if disk != 0xFFFF else None
+
+
+def _used(kind, count, volumes, text, first, pw, stop):
+    """實際用到前面幾個分割檔；無法確認時為 None，不屬於同一套的檔案才不會被刪除。"""
+    if len(volumes) == 1:
+        return 1
+    if any(OLD_ZIP.match(Path(v).name) for v in volumes):
+        count = zip_disks(first) or count
+    if not count and kind != SEVEN:             # WinRAR 和 UnRAR 不列出數量：先問 7-Zip，沒有安裝就看解壓縮時開啟過哪些檔案
+        for p in find_tools():
+            if (found := resolve_tool(p)) and found[1] == SEVEN:
+                try:
+                    count = (_inspect(*found, first, pw, stop) or (0, 0, None))[2]
+                except (ExtractError, OSError):
+                    pass
+                break
+        if not count:
+            low = text.lower()
+            count = max((i for i, v in enumerate(volumes, 1) if re.search(r"(?:^|[\\/\s])" + re.escape(Path(v).name.lower()) + r"\s*$", low, re.M)), default=None)
+    return min(count, len(volumes)) if count else None
+
+
 def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, reserve=RESERVE, level="normal", flat=False, info=None):
     """解壓縮一組檔案，回傳 (最後的資料夾路徑, 實際用到幾個分割檔；無法確認時為 None)。
 
@@ -626,11 +662,11 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
             info["own"], info["files"] = True, files_in(names)
             if flat:
                 dest = _spread(src, dest_parent, clash, backup, guard | {Path(v).name.lower() for v in volumes}, info)
-                return str(dest), 1 if len(volumes) == 1 else min(count, len(volumes)) if count else None
+                return str(dest), _used(kind, count, volumes, text, _arg(first), pw, stop)
             if len(top) == 1 and top[0].is_dir(follow_symlinks=False) and top[0].name.lower() == stem_of(Path(volumes[0]).name).lower():
                 src = top[0].path               # 避免 A\\A\\ 這種重複的資料夾
             dest = _place(src, dest, clash, backup, stem_of(Path(volumes[0]).name), info)
-            return str(dest), 1 if len(volumes) == 1 else min(count, len(volumes)) if count else None
+            return str(dest), _used(kind, count, volumes, text, _arg(first), pw, stop)
         if crc and tried == [""]:
             raise ExtractError("broken", tr("解壓縮失敗，檔案可能損壞，或需要密碼"))
         raise ExtractError("password", tr("解壓縮密碼錯誤，或檔案損壞") if crc else tr("解壓縮密碼錯誤") if any(passwords) else tr("這個壓縮檔需要密碼"))

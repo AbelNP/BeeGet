@@ -282,3 +282,18 @@ def test_changelog_has_this_version():
     import main
     text = (Path(main.__file__).parent / "CHANGELOG.md").read_text(encoding="utf-8")
     assert re.search(rf"^## {re.escape(main.VERSION)}$", text, re.M)
+
+
+@pytest.mark.parametrize("seven, output, used", [
+    (3, "", 3), (2, "", 2),                                                                  # 7-Zip 說用到幾個
+    (None, "Extracting from D:\\x\\s.part1.rar\r\n\r\nExtracting from D:\\x\\s.part2.rar\r\nAll OK\r\n", 2),   # 第 3 個不屬於同一套
+    (None, "正在從 D:\\x\\s.part3.rar\n完成", 3), (None, "All OK", None), (None, "Extracting from D:\\x\\as.part3.rar\n", None)])
+def test_unrar_volume_count(monkeypatch, seven, output, used):
+    """UnRAR 不列出分割檔數量，仍要知道用到哪些，才能刪除來源檔。"""
+    vols = [f"D:/x/s.part{n}.rar" for n in (1, 2, 3)]
+    monkeypatch.setattr(X, "find_tools", lambda: ["7z"] if seven else [])
+    monkeypatch.setattr(X, "resolve_tool", lambda p: (p, X.SEVEN))
+    monkeypatch.setattr(X, "_inspect", lambda *a: (["a"], 1, seven))
+    assert X._used(X.RAR, None, vols, output, vols[0], "", None) == used
+    assert X._used(X.RAR, None, vols[:1], output, vols[0], "", None) == 1
+    assert X._used(X.SEVEN, 2, vols, "", vols[0], "", None) == 2
