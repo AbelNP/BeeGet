@@ -1,0 +1,161 @@
+# -*- coding: utf-8 -*-
+"""重畫速度、換外觀、搜尋與睡眠後的連線。"""
+import time
+import weakref
+
+import pytest
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSettings
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QCheckBox
+
+import engine as E
+import main as M
+import theme
+
+A, B = "https://transfer.it/t/" + "a" * 12, "https://transfer.it/t/" + "b" * 12
+
+
+@pytest.fixture
+def window(tmp_path):
+    M.make_app()
+    s = QSettings(str(tmp_path / "s.ini"), QSettings.IniFormat)
+    s.setValue("folder", str(tmp_path)); s.setValue("theme", "light")
+    w = M.MainWindow(E.Engine(), s)
+    w.timer.stop(); w.engine.timer.stop(); w.use_theme(); M.link_keys.clear()
+    yield w
+    M.link_keys.clear()
+    s.setValue("theme", "light"); w.use_theme()
+    w.quitting = True
+    w.close()
+    w.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def task(name, **more):
+    t = E.Task(A, "a" * 12, name, [0] * 8, 2048, "x", ["t", name])
+    for k, v in more.items():
+        setattr(t, k, v)
+    return t
+
+
+def test_every_column(window):
+    m = window.model
+    window.engine.tasks = [task("a.zip", state=E.RUN, done=1024, speed=1024, memo="客戶"), task("b.zip", lock="need", expiry=time.time() + 9 * 86400)]
+    m.grouped = False; m.refresh()
+    cell = lambda r: [m.data(m.index(r, c)) for c in range(7)]
+    a, b = window.engine.tasks
+    assert cell(0) == ["【客戶】a.zip", M.human(2048), "", M.human(1024) + "/s", M.clock(1), M.expiry_text(a), a.status]
+    assert cell(1) == [b.name, "", "", "", M.clock(b.eta), M.expiry_text(b), b.status] and b.status and M.expiry_text(b)
+
+
+def test_only_wanted_column_is_computed(window, monkeypatch):
+    m = window.model
+    window.engine.tasks = [task("a.zip")]; m.refresh()
+    monkeypatch.setattr(M, "expiry_text", lambda t: 1 / 0)
+    assert m.data(m.index(0, 0)) == "a.zip"
+
+
+def test_only_changed_rows_are_painted(window):
+    e, v, painted = window.engine, window.view, set()
+    e.tasks = [task(f"f{i}.zip", state=E.RUN if i < 2 else E.WAIT, done=100) for i in range(8)]
+    window.model.grouped = False; window.show(); e.changed.emit(); QApplication.processEvents(); e.changed.emit(); QApplication.processEvents()
+
+    class Spy(QObject):                                     # 記下實際重畫了哪幾列
+        def eventFilter(self, _, ev):
+            if ev.type() == QEvent.Paint:
+                painted.update(r for r in range(8) if ev.region().intersects(v.visualRect(window.model.index(r, 2)).adjusted(2, 2, -2, -2)))
+            return False
+    spy = Spy(); v.viewport().installEventFilter(spy)
+
+    def rows(change):
+        painted.clear(); v.skips = 0; change(); e.changed.emit(); QApplication.processEvents()
+        return set(painted)
+    a, b = e.tasks[0], e.tasks[5]
+    assert rows(lambda: None) == set()
+    assert rows(lambda: setattr(a, "done", 1500)) == {0}
+    # 每一種看得到的變化都要重畫
+    for key, value in (("speed", 5000), ("state", E.FAIL), ("lock", "need"), ("lock", ""), ("memo", "客戶"), ("expiry", time.time() + 86400), ("x_pct", 5), ("state", E.PAUSE)):
+        assert 5 in rows(lambda: setattr(b, key, value)), key
+    v.skips = 9; painted.clear(); e.changed.emit(); QApplication.processEvents()
+    assert painted == set(range(8))                         # 定期全部重畫一次
+
+
+def test_icons_are_kept_until_theme_changes(window):
+    first = theme.icon("eye")
+    assert theme.icon("eye").cacheKey() == first.cacheKey() != theme.icon("eye", "blue").cacheKey()
+    theme.apply(QApplication.instance(), "dark")
+    assert theme.icon("eye").cacheKey() != first.cacheKey()
+    shot = theme.icon("eye").pixmap(48, 48).toImage()
+    assert theme.DARK["icon"] in {shot.pixelColor(x, y).name() for x in range(48) for y in range(48)}
+
+
+def test_open_dialogs_follow_theme(window):
+    s = window.settings
+    window.engine.tasks = [task("a.zip")]
+    o, p, wl = M.OptionsDialog(window, s, window.vault), M.PickDialog(window, window.engine.tasks, lambda t: (0, 0, ""), 0), M.Welcome(s)
+    labels = [o.tool_state, p.space, wl.tool]
+    tones = [x.property("tone") for x in labels]
+    assert all(tones)
+    before = o.b_more.icon().cacheKey()
+    s.setValue("theme", "dark"); window.use_theme()
+    assert [x.styleSheet() for x in labels] == [f"color:{theme.DARK[t]}" for t in tones]
+    assert o.b_more.icon().cacheKey() not in (before, 0)
+    for d in (o, p, wl):
+        d.deleteLater()
+
+
+def test_works_without_mark_images(window, monkeypatch, tmp_path):
+    def nowhere():
+        raise FileNotFoundError("no temp folder")
+    (tmp_path / "file").write_text("x")
+    monkeypatch.setattr(theme.QStandardPaths, "writableLocation", lambda *a: str(tmp_path / "file"))
+    monkeypatch.setattr(theme.tempfile, "gettempdir", nowhere)
+    theme.apply(QApplication.instance(), "light")
+    css = QApplication.instance().styleSheet()
+    assert "url(" not in css and "::indicator:checked { background" not in css and "QRadioButton::indicator" in css and "@" not in css
+    box = QCheckBox(); box.resize(30, 30)
+    off = box.grab().toImage(); box.setChecked(True)
+    assert box.grab().toImage() != off                      # 仍然看得出有沒有勾選
+
+
+def history(window, n):
+    window.engine.history = {f"{'a' * 12}:{i}": [f"檔案{i}.zip", 10, time.time() - i] for i in range(n)}
+    return M.HistoryDialog(window, window.engine)
+
+
+def test_search_waits_for_typing(window):
+    d = history(window, M.HistoryDialog.QUICK + 1); runs = []
+    d.table.model().rowsAboutToBeRemoved.connect(lambda *_: runs.append(1))
+    QTest.keyClicks(d.find, "zip"); d.find.setText("檔案7.zip")
+    assert not runs and d.table.rowCount() > 1
+    QTest.qWait(400)
+    assert len(runs) == 1 and [d.table.item(r, 0).text() for r in range(d.table.rowCount())] == ["檔案7.zip"]
+
+
+def test_export_uses_latest_search(window, tmp_path, monkeypatch):
+    f = tmp_path / "x.csv"
+    monkeypatch.setattr(M.QFileDialog, "getSaveFileName", lambda *a: (str(f), "")); monkeypatch.setattr(M, "reveal", lambda p: True)
+    d = history(window, M.HistoryDialog.QUICK + 1)
+    d.find.setText("檔案7.zip"); d.write_csv()
+    assert len(f.read_text(encoding="utf-8-sig").splitlines()) == 2 and not d.typing.isActive()
+
+
+def test_cancel_forgets_download_passwords(window):
+    d = window.open_adder()
+    M.take_links(A + "\n下載密碼：one"); M.take_links(B + "\n下載密碼：two")
+    window.vault.reading = [(B, "")]                        # B 還在讀取，之後要用
+    d.reject()
+    assert M.link_keys == {B: "two"}
+    window.vault.reading = []
+
+
+def test_old_connections_close_after_wake(window):
+    e = window.engine
+    old, busy = weakref.ref(e.http), e.http                 # busy：有執行緒還在用
+    e._wake_up()
+    assert e.sweep > time.monotonic() and not busy.is_closed
+    e.sweep = time.monotonic() - 1; e._tick()
+    assert e.sweep == 0 and old() is busy and not busy.is_closed
+    del busy
+    e.sweep = time.monotonic() - 1; e._tick()
+    assert old() is None

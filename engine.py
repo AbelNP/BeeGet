@@ -6,6 +6,7 @@
 """
 import ctypes
 import base64
+import gc
 import json
 import os
 import re
@@ -424,6 +425,7 @@ class Engine(QObject):
         self.hold_why = ""           # 先不下載的原因，見 hold()
         self.keep_awake = False      # 有定時任務時由介面設定
         self.client = Client(api)
+        self.sweep = 0.0                        # 什麼時候回收睡眠前的舊連線；0 表示沒有
         self.checking = False
         self.http = self._new_http()
         self.state_file = Path(state_file) if state_file else None
@@ -882,6 +884,9 @@ class Engine(QObject):
             self.last_tick = 0.0
         if active or self.x_group or any(t.state == WAIT for t in self.tasks):
             self._fill()
+        if self.sweep and now >= self.sweep:
+            self.sweep = 0.0
+            gc.collect()                        # 沒有人使用的舊連線在這時關閉；還在用的不受影響
         self._extract_next()
         self._purge()
         if now >= self.next_save:
@@ -917,8 +922,9 @@ class Engine(QObject):
         """電腦剛從睡眠醒來：原本的連線多半已經失效，中斷後重新連線，不用等到逾時。"""
         log.event("computer woke up")
         self._awake = None                      # 重新要求 Windows 不要自動睡眠
-        self.http = self._new_http()            # 閒置的舊連線也已失效，換一組新的；舊的用完會自己釋放
+        self.http = self._new_http()            # 閒置的舊連線也已失效，換一組新的
         self.client.renew()
+        self.sweep = time.monotonic() + 90      # 舊的不能直接關閉，可能還有執行緒在用；等它們都結束再回收
         for t in self.tasks:
             if t.state == RUN:
                 with self.lock:

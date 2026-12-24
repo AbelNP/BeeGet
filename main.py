@@ -25,7 +25,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket, QNetworkInformation
 from PySide6.QtWidgets import (QInputDialog, QApplication, QTextBrowser, QCheckBox, QComboBox, QCompleter, QDateTimeEdit, QDoubleSpinBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,                                QPushButton, QRadioButton, QSpinBox, QSplitter, QStackedWidget,
-                               QSizePolicy, QStyledItemDelegate, QSystemTrayIcon, QTabWidget, QTableView, QTableWidget, QTableWidgetItem, QTimeEdit,
+                               QSizePolicy, QStyle, QStyledItemDelegate, QSystemTrayIcon, QTabWidget, QTableView, QTableWidget, QTableWidgetItem, QTimeEdit,
                                QAbstractItemView, QToolBar, QToolTip, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 import extractor
@@ -461,10 +461,15 @@ class TaskModel(QAbstractTableModel):
     def data(self, ix, role=Qt.DisplayRole):
         t, c = self.rows[ix.row()], ix.column()
         group = isinstance(t, Group)
-        if role == Qt.DisplayRole:
-            top = None if group or self.flat else self.groups.get(t.link)
-            return [with_memo(t.name, "" if top and top.memo else t.memo), "" if t.lock else human(t.size), "", f"{human(t.speed)}/s" if t.speed else "",
-                    clock(t.eta), expiry_text(t), t.status][c]
+        if role == Qt.DisplayRole:              # 只算要用的那一欄；每次重畫都會呼叫很多次
+            if c == 0:
+                top = None if group or self.flat else self.groups.get(t.link)
+                return with_memo(t.name, "" if top and top.memo else t.memo)
+            if c == 1:
+                return "" if t.lock else human(t.size)
+            if c == 3:
+                return f"{human(t.speed)}/s" if t.speed else ""
+            return clock(t.eta) if c == 4 else expiry_text(t) if c == 5 else t.status if c == 6 else ""
         if role == Qt.UserRole:
             return t
         if role == Qt.DecorationRole and c == 0:
@@ -492,6 +497,12 @@ class TaskModel(QAbstractTableModel):
                 return t.why
             return tr("按兩下可修改到期日") if c == 5 else tr("{0}\n{1}\n儲存到：{2}", t.name, t.link, t.path.parent) + self.said_by(t)
 
+    def look(self, r):
+        """這一列畫面上看得到的全部內容；和上次相同就不用重畫。"""
+        t = self.rows[r]
+        return (t, *(self.data(self.index(r, c)) for c in range(len(self.HEAD))), self.mark(t).cacheKey(), t.color if isinstance(t, Group) else color_of(t),
+                t.state, t.lock, t.x, t.x_pct, t.done * 100 // t.size if t.size else 0, remedy(t), bool(t.expiry and t.expiry - time.time() < 3 * 86400))
+
     @staticmethod
     def said_by(t):
         return "\n" + tr("寄件人留言：{0}", " ".join(t.message.split())[:300]) if t.message else ""
@@ -507,6 +518,19 @@ class TaskView(QTableView):
         self.setDragEnabled(True); self.setAcceptDrops(True)
         self.setDragDropMode(QAbstractItemView.DragDrop)
         self.setDragDropOverwriteMode(False); self.setDropIndicatorShown(True)
+        self.seen, self.skips = {}, 0       # {列: 上次的內容}；連續幾次只重畫部分
+
+    def dataChanged(self, first, last, roles=()):
+        """每 0.5 秒會通知一次整張清單，只重畫看得到而且有變化的列。每 10 次仍全部重畫一次，以防漏掉。"""
+        m, top, end = self.model(), self.rowAt(0), self.rowAt(self.viewport().height() - 1)
+        rows = range(max(0, top), (end if end >= 0 else m.rowCount() - 1) + 1) if top >= 0 else ()
+        old, self.seen = self.seen, {r: m.look(r) for r in rows}
+        self.skips = (self.skips + 1) % 10
+        if not self.skips:
+            return super().dataChanged(first, last, roles)
+        for r in rows:
+            if first.row() <= r <= last.row() and old.get(r) != self.seen[r]:
+                super().dataChanged(m.index(r, 0), m.index(r, m.columnCount() - 1), roles)
 
     def paintEvent(self, e):
         super().paintEvent(e)
@@ -564,7 +588,8 @@ class CellDelegate(QStyledItemDelegate):
 
     def initStyleOption(self, opt, ix):
         super().initStyleOption(opt, ix)
-        opt.palette.setColor(QPalette.HighlightedText, ix.data(Qt.ForegroundRole) or QColor(color("text")))
+        if opt.state & QStyle.State_Selected:
+            opt.palette.setColor(QPalette.HighlightedText, ix.data(Qt.ForegroundRole) or QColor(color("text")))
 
 
 class ProgressDelegate(CellDelegate):
@@ -1304,14 +1329,14 @@ class AddDialog(QDialog):
             self.say(tr("在這裡貼上連結，或直接在瀏覽器複製連結"), "gray")
         folder = self.folder.text().strip()
         self.free = free = free_space(folder) if folder and os.path.isabs(folder) else None
-        self.space.setStyleSheet("" if free is not None else f"color:{color('red')}")
+        theme.tint(self.space, "" if free is not None else "red")
         self.space.setText(tr("磁碟可用空間 {0}", human(free)) if free is not None else tr("請選擇有效的資料夾"))
         self.ok.setEnabled(bool(n) and not bad and free is not None)
 
     def say(self, text, tone):
         self.said = (text, tone)
         self.result.setText(text)
-        self.result.setStyleSheet(f"color:{color(tone)}")
+        theme.tint(self.result, tone)
         self.tight()
 
     def paste(self):
@@ -1418,6 +1443,9 @@ class AddDialog(QDialog):
         self.hide()
 
     def reject(self):                   # 取消、Esc
+        busy = {link for link, *_ in self.vault.reading}
+        for link in [x for x in link_keys if x not in busy]:    # 取消後不留下載密碼；還在讀取的連結仍要用
+            del link_keys[link]
         self.vault.pending = []
         self.vault.save()
         self.reset()
@@ -1528,7 +1556,7 @@ class PickDialog(QDialog):
         text, tone = ((tr("{0}，空間不足，下載還差 {1}", free, human(down)), "red") if down else
                        (tr("{0}，夠下載，但解壓縮可能還差約 {1}", free, human(full)), "amber") if full else (tr("{0}，空間足夠", free), "green"))
         self.space.setText(text + tr("（已計入清單中等待的檔案，並保留 {0} GB）", self.reserve // GB))
-        self.space.setStyleSheet(f"color:{color(tone)}")
+        theme.tint(self.space, tone)
         self.ok.setEnabled(bool(c))
 
 
@@ -1802,7 +1830,7 @@ class OptionsDialog(QDialog):
         hit = [(tab, name) for tab, name, differs in self.advanced if differs()]
         for i, name in enumerate(self.names):
             self.tabs.setTabText(i, name + (" •" if any(tab == i for tab, _ in hit) else ""))
-        self.changed.setStyleSheet(f"color:{color('red')}" if self.wrong else "")
+        theme.tint(self.changed, "red" if self.wrong else "")
         self.changed.setText(self.wrong if self.wrong or not hit else tr("改過 {0} 項（分頁標示 •）", len(hit)) if self.more else tr("改過 {0} 項", len(hit)))
         self.changed.setToolTip("\n".join(tr("{0}：{1}", self.names[tab], name) for tab, name in hit))
 
@@ -1829,8 +1857,8 @@ class OptionsDialog(QDialog):
         else:
             text, tone = tr("✓ 可以使用：{0}（支援 zip、7z、rar）", tool[1]), "green"
         self.tool_state.setText(text)
-        self.tool_state.setStyleSheet(f"color:{color(tone)}")
-        self.tool_hint.setText(text if tone != "green" else ""); self.tool_hint.setStyleSheet(self.tool_state.styleSheet())
+        theme.tint(self.tool_state, tone)
+        self.tool_hint.setText(text if tone != "green" else ""); theme.tint(self.tool_hint, tone)
         self.tool_hint.setVisible(tone != "green")
         self.b_seven.need(tone == "red")
 
@@ -2025,6 +2053,7 @@ class HistoryDialog(QDialog):
     SIZES = {0: QSize(900, 480), 1: QSize(900, 600)}       # 統計、下載紀錄
     KEYS = {0: "stats_size", 1: "history_size_1"}         # 記住大小的設定名稱
     ROWS = 1000                         # 一次最多顯示幾筆，太多時請使用者縮小範圍
+    QUICK = 300                         # 紀錄不超過這個數量時，邊打字邊搜尋
 
     def __init__(self, parent, engine, tab=1):
         super().__init__(parent)
@@ -2103,7 +2132,8 @@ class HistoryDialog(QDialog):
             b.setAutoDefault(False)
         box.addLayout(row)
         self.list_purposes()
-        self.find.textChanged.connect(self.fill); self.which.currentIndexChanged.connect(self.fill)
+        self.typing = QTimer(self, singleShot=True, interval=250); self.typing.timeout.connect(self.fill)
+        self.find.textChanged.connect(self.find_soon); self.which.currentIndexChanged.connect(self.fill)
         t.itemSelectionChanged.connect(self.state)
         end = QHBoxLayout(); end.addStretch(); end.addWidget(close); outer.addLayout(end)
         self.b_csv.clicked.connect(self.export); self.b_memo.clicked.connect(self.edit_purpose)
@@ -2164,7 +2194,20 @@ class HistoryDialog(QDialog):
     def words(self):
         return self.find.text().lower().split()
 
+    def find_soon(self):
+        """紀錄多的時候，等打字停下來再搜尋，輸入才不會頓。"""
+        if len(self.engine.history) > self.QUICK:
+            self.typing.start()
+        else:
+            self.fill()
+
+    def fill_now(self):
+        """還在等打字停下來時，先完成搜尋；匯出的內容才會和搜尋的字一致。"""
+        if self.typing.isActive():
+            self.fill()
+
     def fill(self, *_):
+        self.typing.stop()
         words, which = self.words(), self.which.currentData()
         rows = []
         for k, v in self.engine.history.items():
@@ -2213,6 +2256,7 @@ class HistoryDialog(QDialog):
 
     def export(self):
         """匯出目前搜尋到的所有紀錄，不受畫面最多顯示幾筆的限制。"""
+        self.fill_now()
         ask = QMessageBox(QMessageBox.Question, tr("匯出 CSV"), tr("要匯出 {0} 筆紀錄嗎？", len(self.found)), parent=self)
         also = QCheckBox(tr("包含原始連結（拿到檔案的人都能下載）"))
         ask.setCheckBox(also)
@@ -2223,6 +2267,7 @@ class HistoryDialog(QDialog):
             self.write_csv(also.isChecked())
 
     def write_csv(self, links=False):
+        self.fill_now()
         out = io.StringIO()
         w = csv.writer(out, lineterminator="\n")
         w.writerow([tr("檔案名稱"), tr("用途"), tr("大小（MB）"), tr("完成時間"), tr("位置"), tr("標題"), tr("寄件人留言"), tr("壓縮檔內容"), *([tr("連結")] if links else [])])
@@ -2408,7 +2453,7 @@ class Welcome(QDialog):
             text, tone = tr("沒有找到。可以安裝 <a href=\"{0}\">7-Zip</a>（免費）後按「重新檢查」，或略過，之後再安裝", extractor.DOWNLOAD_7ZIP), "amber"
         self.b_seven.need(not tool or bool(extractor.too_old(*tool)))
         self.tool.setText(text)
-        self.tool.setStyleSheet(f"color:{color(tone)}")
+        theme.tint(self.tool, tone)
 
     def accept(self):
         self.settings.setValue("folder", os.path.normpath(self.folder.text().strip()))
@@ -2889,6 +2934,7 @@ class MainWindow(QMainWindow):
         self.graph.update()
         if self.adder:
             self.adder.retheme()
+        theme.refresh(QApplication.allWidgets())        # 開著的選項、選檔等視窗
 
     def use_theme(self):
         theme.apply(QApplication.instance(), self.settings.value("theme", "auto"))

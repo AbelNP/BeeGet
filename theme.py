@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
 """淺色與深色外觀。顏色一律用名稱取用：theme.c("red")。"""
 import os
+import re
 import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QStandardPaths, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import QAbstractButton
+
+import log
 
 LIGHT = {
     "blue": "#1f6feb", "green": "#1a7f4b", "amber": "#9a6200", "red": "#c62828", "gray": "#5f6b7a",
@@ -24,6 +28,8 @@ DARK = {
     "primary": "#2f6fdb", "primaryhover": "#3f7fe9", "primaryoff": "#2b4470", "onprimary": "#ffffff",
 }
 now = dict(LIGHT)
+made = {}                       # 畫好的圖示 {(圖形, 顏色名稱): QIcon}；換外觀時清掉
+kinds = {}                      # {圖示的 cacheKey: (圖形, 顏色名稱)}，換外觀時才知道要重畫成什麼
 
 QSS = """
 QMainWindow, QDialog, QMessageBox { background: @back; }
@@ -105,18 +111,22 @@ def _marks():
     """把勾選、箭頭的圖示存成檔案（QSS 只能從檔案讀圖）。淺色和深色各一份。
 
     放在使用者資料夾而不是暫存資料夾，程式開著很多天也不會被 Windows 清掉。
+    兩個資料夾都不能用時回傳空的，改用內建的樣式。
     """
     names = {"check": ("check", "onprimary"), "part": ("minus", "onprimary"), "down": ("open", "gray"), "up": ("shut", "gray")}
     look = "dark" if now["back"] == DARK["back"] else "light"
-    for folder in (Path(QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation)) / "BeeGet" / "cache",
-                   Path(tempfile.gettempdir()) / "BeeGet"):
+    for place in (lambda: Path(QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation)) / "BeeGet" / "cache",
+                  lambda: Path(tempfile.gettempdir()) / "BeeGet"):
         try:
+            folder = place()
             folder.mkdir(parents=True, exist_ok=True)
         except OSError:
             continue
-        if all(icon(*kind).pixmap(48, 48).save(str(folder / f"{name}-{look}.png")) for name, kind in names.items()):
-            break
-    return {name: str(folder / f"{name}-{look}.png").replace(os.sep, "/") for name in names}
+        files = {name: folder / f"{name}-{look}.png" for name in names}
+        if all([icon(*kind).pixmap(48, 48).save(str(files[name])) or files[name].is_file() for name, kind in names.items()]):
+            return {name: str(f).replace(os.sep, "/") for name, f in files.items()}
+    log.event("cannot save the check mark images")
+    return {}
 
 
 def c(name):
@@ -133,6 +143,7 @@ def apply(app, mode):
     want = {"dark": Qt.ColorScheme.Dark, "light": Qt.ColorScheme.Light}.get(mode, Qt.ColorScheme.Unknown)
     app.styleHints().setColorScheme(want)
     now.update(DARK if is_dark(app, mode) else LIGHT)
+    made.clear()
     pal = QPalette()
     for role, name in ((QPalette.Window, "back"), (QPalette.WindowText, "text"), (QPalette.Base, "card"),
                        (QPalette.AlternateBase, "back"), (QPalette.Text, "text"), (QPalette.Button, "card"),
@@ -144,16 +155,43 @@ def apply(app, mode):
     for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
         pal.setColor(QPalette.Disabled, role, QColor(now["off"]))
     app.setPalette(pal)
-    css = QSS
-    for name, path in _marks().items():
+    css, marks = QSS, _marks()
+    for name, path in marks.items():
         css = css.replace(f"url(%{name}%)", f'url("{path}")')
+    if not marks:                       # 沒有圖檔：拿掉這些規則，勾選和箭頭由 Qt 自己畫
+        css = re.sub(r"^Q(CheckBox|TreeView)::indicator.*$|^.*url\(%.*$", "", css, flags=re.M)
     for name in sorted(now, key=len, reverse=True):     # 長的先換，避免 @mark 吃掉 @markedge
         css = css.replace("@" + name, now[name])
     app.setStyleSheet(css)
 
 
+def tint(widget, tone):
+    """設定文字顏色並記住顏色名稱，換外觀時才能一起換。tone 空白表示一般顏色。"""
+    widget.setProperty("tone", tone)
+    widget.setStyleSheet(f"color:{c(tone)}" if tone else "")
+
+
+def refresh(widgets):
+    """換外觀後，更新已經開著的視窗：tint 設定的文字顏色，以及按鈕和輸入框裡的圖示。"""
+    for w in widgets:
+        if tone := w.property("tone"):
+            tint(w, tone)
+        for x in (*w.actions(), *([w] if isinstance(w, QAbstractButton) else [])):
+            if (kind := kinds.get(x.icon().cacheKey())) and kind[0] != "app":
+                x.setIcon(icon(*kind))
+
+
 def icon(kind, color="icon"):
-    """自己畫的向量圖示，高 DPI 螢幕也清晰。color 是顏色名稱。"""
+    """圖示畫一次就留著重複使用。color 是顏色名稱。"""
+    key = (kind, color)
+    if key not in made:
+        made[key] = _draw(kind, color)
+        kinds[made[key].cacheKey()] = key
+    return made[key]
+
+
+def _draw(kind, color):
+    """自己畫的向量圖示，高 DPI 螢幕也清晰。"""
     result = QIcon()
     for tint, mode in ((color, QIcon.Normal), ("off", QIcon.Disabled)):
         tint = QColor(c(tint))
