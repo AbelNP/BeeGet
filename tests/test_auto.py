@@ -245,11 +245,12 @@ def test_install_button(w, monkeypatch):
         return 0
     t = task(); t.state, t.x, t.x_note = E.DONE, "skip", "tool"; w.engine.tasks = [t]
     more = []; monkeypatch.setattr(w.engine, "extract", lambda ts: more.extend(ts))
+    told = []; M.seven.done.connect(told.append)            # 最後才收到通知，收到時畫面都更新好了
     for ok in (False, True):
         monkeypatch.setattr(M.system, "install_7zip", lambda ok=ok: install(ok))
         d.b_seven.click(); assert M.seven.busy or runs
         end = time.time() + 5
-        while (M.seven.busy or len(runs) < 1 + ok) and time.time() < end:
+        while len(told) < 1 + ok and time.time() < end:
             QApplication.processEvents(); time.sleep(0.01)
         QApplication.processEvents()
     assert runs == [False, True] and len(warned) == 1 and more == [t]
