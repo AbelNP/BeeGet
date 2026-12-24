@@ -2022,7 +2022,7 @@ class Reading:
 
 class HistoryDialog(QDialog):
     """下載過的檔案，可以搜尋；上方顯示統計。"""
-    SIZES = {0: QSize(560, 360), 1: QSize(900, 680)}       # 統計、下載紀錄
+    SIZES = {0: QSize(900, 480), 1: QSize(900, 600)}       # 統計、下載紀錄
     KEYS = {0: "stats_size", 1: "history_size_1"}         # 記住大小的設定名稱
     ROWS = 1000                         # 一次最多顯示幾筆，太多時請使用者縮小範圍
 
@@ -2033,24 +2033,24 @@ class HistoryDialog(QDialog):
         outer = QVBoxLayout(self); outer.setContentsMargins(12, 10, 12, 10)
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs)
-        page = QWidget(); box = QVBoxLayout(page); box.setContentsMargins(12, 6, 12, 8); box.setSpacing(6)
+        page = QWidget(); box = QVBoxLayout(page); box.setContentsMargins(14, 10, 14, 10); box.setSpacing(8)
         self.tabs.addTab(page, tr("統計"))
         self.numbers = []
 
         def cards(title, items):
             col = QVBoxLayout(); col.setSpacing(6)
             col.addWidget(QLabel(title, objectName="section"))
-            line = QHBoxLayout(); line.setSpacing(6)
+            line = QHBoxLayout(); line.setSpacing(8)
             for name, value, note, tip in items:
                 tile = QFrame(objectName="tile"); cell = QVBoxLayout(tile)
-                cell.setContentsMargins(9, 4, 6, 4); cell.setSpacing(0)
+                cell.setContentsMargins(12, 6, 12, 6); cell.setSpacing(0)
                 number = QLabel(value, objectName="number"); tile.setToolTip(tip)
                 cell.addWidget(QLabel(name, objectName="hint")); cell.addWidget(number); cell.addWidget(QLabel(note, objectName="hint"))
                 line.addWidget(tile, 1)
                 self.numbers.append(number)
             col.addLayout(line)
             return col
-        row = QHBoxLayout(); row.setSpacing(14)
+        row = QHBoxLayout(); row.setSpacing(24)
         row.addLayout(cards(tr("下載量"), [(name, human(size), tr("{0} 個檔案", n), "") for name, (n, size) in
                                           zip((tr("今天"), tr("本月"), tr("全部")), engine.totals())]), 3)
         row.addLayout(cards(tr("速度"), [(name, f"{human(v)}/s" if v else "—", tr("本月"), tr("只計算真正在下載的時間"))
@@ -2418,6 +2418,7 @@ class Welcome(QDialog):
 
 class MainWindow(QMainWindow):
     news = Signal(str, bool)            # (新版本或空字串、「error」, 是否由使用者按的)
+    SIZE = QSize(1080, 640)             # 預設大小
     FILTERS = [("未完成", None, "list"), (RUN, RUN, "play"), (WAIT, WAIT, "clock"),
                (PAUSE, PAUSE, "pause"), (DONE, DONE, "check"), (FAIL, FAIL, "fail"), (X_FAIL, X_FAIL, "zipfail")]
 
@@ -2466,7 +2467,7 @@ class MainWindow(QMainWindow):
         self.shown = None
         self.setWindowTitle(app_title())
         self.setWindowIcon(icon("app"))
-        self.resize(1160, 700)
+        self.resize(self.SIZE)
         self.setMinimumSize(860, 480)
         self.setAcceptDrops(True)
         self._actions()
@@ -3351,10 +3352,12 @@ class MainWindow(QMainWindow):
         return d
 
     def default_sizes(self):
-        """主視窗和新增視窗都回到預設大小，並移到螢幕中間。"""
+        """主視窗、新增視窗、統計與下載紀錄都回到預設大小，主視窗移到螢幕中間。"""
+        for key in HistoryDialog.KEYS.values():
+            self.settings.remove(key)
         self.showNormal()
         area = self.screen().availableGeometry()
-        self.resize(min(1160, area.width()), min(700, area.height()))
+        self.resize(self.SIZE.boundedTo(area.size()))
         QMainWindow.move(self, area.center() - self.rect().center())    # self.move 是調整下載順序
         if self.adder:
             if self.adder.isMaximized():

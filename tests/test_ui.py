@@ -558,7 +558,7 @@ def test_sizes_can_be_reset(window):
     d.resize(600, 480); d.pw_width = 100; d.hide(); window.resize(900, 500)
     window.default_sizes()
     assert d.width() == 680 and d.pw_width == 200 and not window.settings.contains("add_size")
-    assert window.width() == max(860, min(1160, window.screen().availableGeometry().width()))
+    assert window.width() == max(860, min(1080, window.screen().availableGeometry().width()))
 
 
 def test_text_never_overlaps_when_small(window):

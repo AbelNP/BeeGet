@@ -31,7 +31,8 @@ def make(tmp_path, monkeypatch):
         return w
     yield new
     for w in made:
-        w.quitting = True; w.close()
+        if not w.quitting:              # 測試裡已經關過的不能再關一次
+            w.quitting = True; w.close()
     for x in QApplication.topLevelWidgets():
         x.deleteLater()
     QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
