@@ -198,3 +198,24 @@ def test_server_drops_the_connection(tmp_path, monkeypatch, server, works):
         assert len(good) == 2 and good[1][2].startswith("bytes=") and t.route == works
         assert works == 1 or "x=AAAAAAAAAAAA&n=FILE0000&fn=%E6%AA%94" in good[0][1]
     e.shutdown(); srv.shutdown()
+
+
+@pytest.mark.parametrize("already", [False, True], ids=["新下載", "已有同名空檔"])
+def test_empty_file_with_wrong_checksum(tmp_path, already):
+    """有些舊的上傳工具會給空檔案錯誤的驗證碼。沒有內容可以損壞，不能當成失敗；有內容的檔案仍要驗證。"""
+    app = M.make_app()
+    e = E.Engine(api=MegaAPI("http://127.0.0.1:9/"))      # 空檔案不需要連線，連不上也能完成
+    t = E.Task(LINK, "A" * 12, "FILE0000", [1, 2, 3, 4, 5, 6, 7, 8], 0, str(tmp_path), ["t", "空的.txt"])
+    if already:
+        t.path.parent.mkdir(); t.path.write_bytes(b""); t.look_at_disk()
+    e.tasks = [t]; e.admit(e.tasks, True)
+    end = time.time() + 10
+    while t.state not in (E.DONE, E.FAIL) and time.time() < end:
+        app.processEvents(); time.sleep(0.01)
+    assert t.state == E.DONE and t.path.read_bytes() == b"" and not t.part.exists(), t.log
+    full = E.Task(LINK, "A" * 12, "FILE0001", t.key, 3, str(tmp_path), ["t", "b.txt"])
+    full.part.write_bytes(b"abc")
+    assert not e._verify(full, threading.Event(), full.part)
+    full.part.write_bytes(b"")                      # 應該有內容，卻是空的
+    assert not e._verify(full, threading.Event(), full.part)
+    e.shutdown()

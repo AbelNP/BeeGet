@@ -1807,5 +1807,7 @@ class Engine(QObject):
         def check():
             if stop.is_set():
                 raise Stopped
+        if not t.size:                          # 空檔案沒有內容可以損壞；有些舊的上傳工具給的驗證碼是錯的
+            return size_of(path) == 0
         with open(long_path(path), "rb") as f:
             return verify(f, t.key, check)
