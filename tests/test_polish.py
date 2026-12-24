@@ -41,7 +41,7 @@ def task(name, **more):
 
 def test_every_column(window):
     m = window.model
-    window.engine.tasks = [task("a.zip", state=E.RUN, done=1024, speed=1024, memo="客戶"), task("b.zip", lock="need", expiry=time.time() + 9 * 86400)]
+    window.engine.tasks = [task("a.zip", state=E.RUN, done=1024, speed=1024, memo="客戶"), task("b.zip", lock="need", expiry=time.time() + 9.5 * 86400)]
     m.grouped = False; m.refresh()
     cell = lambda r: [m.data(m.index(r, c)) for c in range(7)]
     a, b = window.engine.tasks
