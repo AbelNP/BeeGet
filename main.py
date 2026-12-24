@@ -589,7 +589,7 @@ class CellDelegate(QStyledItemDelegate):
     def initStyleOption(self, opt, ix):
         super().initStyleOption(opt, ix)
         if opt.state & QStyle.State_Selected:
-            opt.palette.setColor(QPalette.HighlightedText, ix.data(Qt.ForegroundRole) or QColor(color("text")))
+            opt.palette.setColor(QPalette.HighlightedText, theme.deep(ix.data(Qt.ForegroundRole) or QColor(color("text"))))
 
 
 class ProgressDelegate(CellDelegate):
@@ -654,6 +654,8 @@ class StatusDelegate(CellDelegate):
     def paint(self, p, opt, ix):
         super().paint(p, opt, ix)
         tone = ix.data(Qt.ForegroundRole)
+        if opt.state & QStyle.State_Selected or theme.now["back"] == theme.LIGHT["back"]:       # 深色只有選取時不夠清楚
+            tone = theme.deep(tone)
         _, action, button = self.button(opt, ix)
         m, room = opt.fontMetrics, opt.rect.width() - 28 - (button.width() + 4 if action else 0)
         text = m.elidedText(ix.data(), Qt.ElideRight, max(10, room))

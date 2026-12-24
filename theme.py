@@ -18,6 +18,7 @@ LIGHT = {
     "hover": "#eaf1fd", "press": "#d6e5fc", "select": "#dbe8fd", "group": "#f0f4fa",
     "mark": "#fff0d4", "markedge": "#e0b04a", "disabled": "#f1f3f6",
     "primary": "#1f6feb", "primaryhover": "#1a5fcc", "primaryoff": "#a9c5f3", "onprimary": "#ffffff",
+    "deepblue": "#1857b7", "deepgreen": "#16693e", "deepamber": "#805100", "deepred": "#ac2323", "deepgray": "#535d6a",
 }
 DARK = {
     "blue": "#6ea8ff", "green": "#5cc98f", "amber": "#e0ac4a", "red": "#ff8a80", "gray": "#a3afbf",
@@ -26,6 +27,7 @@ DARK = {
     "hover": "#2d3a4f", "press": "#36486a", "select": "#2f4263", "group": "#282e38",
     "mark": "#4a3b1a", "markedge": "#a07c2c", "disabled": "#262b33",
     "primary": "#2f6fdb", "primaryhover": "#3f7fe9", "primaryoff": "#2b4470", "onprimary": "#ffffff",
+    "deepblue": "#a4c8ff", "deepgreen": "#83d6aa", "deepamber": "#e7be72", "deepred": "#ffafa9", "deepgray": "#bec6d2",
 }
 now = dict(LIGHT)
 made = {}                       # 畫好的圖示 {(圖形, 顏色名稱): QIcon}；換外觀時清掉
@@ -131,6 +133,12 @@ def _marks():
 
 def c(name):
     return now[name]
+
+
+def deep(shade):
+    """同一個顏色更清楚的版本，用在有底色的地方（狀態標籤、選取的列）。shade 是 QColor。"""
+    name = next((k for k in ("blue", "green", "amber", "red", "gray") if now[k] == shade.name()), None)
+    return QColor(now["deep" + name]) if name else shade
 
 
 def is_dark(app, mode):

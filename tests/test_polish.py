@@ -5,6 +5,7 @@ import weakref
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSettings
+from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox
 
@@ -159,3 +160,19 @@ def test_old_connections_close_after_wake(window):
     del busy
     e.sweep = time.monotonic() - 1; e._tick()
     assert old() is None
+
+
+def test_status_text_is_readable():
+    def light(c):
+        return sum(k * (v / 12.92 if v <= .03928 else ((v + .055) / 1.055) ** 2.4) for k, v in zip((.2126, .7152, .0722), c))
+
+    def rgb(name):
+        return QColor(name).getRgbF()[:3]
+    for look in (theme.LIGHT, theme.DARK):
+        for name in ("blue", "green", "amber", "red", "gray"):
+            for back, tone in (("select", "deep" + name), ("card", name if look is theme.DARK else "deep" + name), ("group", name if look is theme.DARK else "deep" + name)):
+                front, under = rgb(look[tone]), rgb(look[back])
+                tag = [b + (f - b) * 30 / 255 for f, b in zip(front, under)]            # 標籤底色
+                for area in (tag, under):
+                    a, b = sorted((light(front), light(area)), reverse=True)
+                    assert (a + .05) / (b + .05) >= 4.5, (name, back)
