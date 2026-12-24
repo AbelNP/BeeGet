@@ -426,9 +426,164 @@ def test_reads_several_links_at_once(monkeypatch):
 
 
 def test_history_window_size_per_tab(w):
+    w.settings.setValue("history_size_0", M.QSize(700, 460))             # 以前記住的大小不再使用
     d = M.HistoryDialog(w, w.engine, 0); d.show(); QApplication.processEvents()
-    small = d.size(); assert small.width() < 800 and small.height() < 520
+    small = d.size(); assert small.width() < 640 and small.height() < 420
     d.tabs.setCurrentIndex(1); assert d.width() >= 780 and d.height() > 520
     d.tabs.setCurrentIndex(0); assert d.size() == small
     d.resize(740, 500); d.reject()
     assert M.HistoryDialog(w, w.engine, 0).size() == M.QSize(740, 500) and M.HistoryDialog(w, w.engine).height() > 520
+
+
+# ---------- 讀取途中先加入 ----------
+def come(w, link, *names, kind="", **k):
+    """讀完一個連結，過了一秒。"""
+    out = [task(link, n, f"h{i}", **k) for i, n in enumerate(names)]
+    w.on_arrived(link, out, kind); w.add_ready()
+    return out
+
+
+@pytest.fixture
+def many(w, monkeypatch):
+    """手動加入 A、B、C 三個連結，正在讀取；出現任何詢問視窗都算失敗。"""
+    def no(*a, **k):
+        raise AssertionError("不能跳出視窗")
+    for name in ("PickDialog", "ask_secret"):
+        monkeypatch.setattr(M, name, no)
+    for name in ("exec", "question", "warning"):
+        monkeypatch.setattr(M.QMessageBox, name, no)
+    monkeypatch.setattr(w, "shortage", lambda tasks: (0, 0, "")); monkeypatch.setattr(w, "metered", lambda: False)
+    w.settings.setValue("auto", False)
+    w.open_adder().add_pairs([(A, "pw a"), (B, ""), (C, "")]); w.submit()
+    return w
+
+
+def links_of(w):
+    return [t.link for t in w.engine.tasks]
+
+
+def test_links_join_while_reading(many):
+    w = many; saved = []; save = w.engine._save
+    w.engine._save = lambda: saved.append([x for x, _ in w.vault.reading]) or save()
+    a = come(w, A, "a.zip"); w.on_reading(1, 1, 0)
+    assert links_of(w) == [A] and a[0].state == E.WAIT and w.scanning and w.analyzing and w.vault.archive == {A: "pw a"}
+    assert saved == [[A, B, C]] and [x for x, _ in w.vault.reading] == [B, C]       # 清單先存檔，才清除保留的連結
+    assert "1 / 3" in w.s_scan.text() and w.reading.note.text() == "已加入 1 個檔案"
+    w.add_ready(); assert len(saved) == 1                               # 沒有新的就不動作
+    b = come(w, B, "s.part1.rar", "s.part2.rar"); assert links_of(w) == [A, B, B]       # 整套分割檔不用選
+    w.engine.remove(b)                                                  # 讀取途中移除的，讀完不能又加回來
+    c = [task(C, "c.zip")]; w.on_arrived(C, c, ""); w.on_analyzed([*a, *b, *c], []); QApplication.processEvents()
+    assert links_of(w) == [A, C] and not w.vault.reading and not w.scanning and not w.s_scan.text() and w.read_before == [0, 0, 0]
+
+
+def test_questions_wait_until_the_end(many, monkeypatch):
+    w = many; asked = []
+    w.engine.history = {f"{'B' * 12}:h0": ["b", 1, 1]}
+    a, b = come(w, A, "a.mp4", "b.mp4"), come(w, B, "b.zip")
+    assert not w.engine.tasks and w.held == {A, B} and "2 個連結讀完後需要你確認" in w.reading.big_note.text() and [x for x, _ in w.vault.reading] == [A, B, C]
+    c = come(w, C, "c.zip"); assert links_of(w) == [C]
+    monkeypatch.setattr(w, "choose", lambda t: asked.append([x.link for x in t]) or t); monkeypatch.setattr(w, "duplicates", lambda t: t)
+    w.on_analyzed([*a, *b, *c], []); QApplication.processEvents()
+    assert asked == [[A, A, B]] and sorted(links_of(w)) == [A, A, B, C] and not w.vault.reading
+
+
+def test_big_file_on_fat_waits(many, monkeypatch):
+    w = many; monkeypatch.setattr(M, "file_system", lambda f: "FAT32")
+    t = task(A); t.size = 5 * M.GB
+    w.on_arrived(A, [t], ""); w.add_ready(); assert w.held == {A} and not w.engine.tasks
+
+
+def test_only_what_fits_joins(many, monkeypatch):
+    w = many; monkeypatch.setattr(w, "shortage", lambda tasks: (1 if any(t.link == A for t in tasks) else 0, 0, ""))
+    w.on_arrived(A, [task(A)], ""); w.on_arrived(B, [task(B)], ""); w.add_ready()
+    assert links_of(w) == [B] and w.held == {A}
+
+
+def test_metered_and_open_dialogs_wait(many, monkeypatch):
+    w = many
+    monkeypatch.setattr(w, "metered", lambda: True); a = come(w, A, "a.zip")
+    assert not w.engine.tasks and w.arrived and "讀完就會" in (w.show_scan() or w.reading.big_note.text())
+    monkeypatch.setattr(w, "metered", lambda: False); monkeypatch.setattr(M.QApplication, "activeModalWidget", lambda: w)
+    w.add_ready(); assert not w.engine.tasks and w.arrived
+    monkeypatch.setattr(M.QApplication, "activeModalWidget", lambda: None); w.add_ready(); assert w.engine.tasks == a
+
+
+def test_password_link_is_listed_at_once(many):
+    w = many; M.link_keys[A] = "bad"; come(w, A, kind="password"); come(w, B, kind="password"); come(w, C, kind="retry")
+    assert [(t.link, t.lock) for t in w.engine.tasks] == [(A, "wrong"), (B, "need")] and [x for x, _ in w.vault.reading] == [C] and A not in M.link_keys
+    c = [task(C)]; w.on_analyzed(c, [(A, "x", "password"), (B, "x", "password")])
+    assert sorted(links_of(w)) == [A, B, C] and {t.link for t in w.selected()} == {A, B}
+
+
+def test_cancel_keeps_what_was_read(many):
+    w = many; w.on_arrived(B, [task(B)], ""); w.on_arrived(A, [task(A), task(A, "z", "i")], "")
+    w.cancel_scan()                                                     # 剛讀到、還不到一秒的也先加入
+    assert links_of(w) == [B] and [x for x, _ in w.adder.pairs()] == [A, C] and not w.scanning and not w.adding.isActive() and not w.vault.batches
+    w.on_arrived(C, [task(C)], ""); w.add_ready(True); assert links_of(w) == [B]
+
+
+def test_failed_save_keeps_the_links(many, monkeypatch):
+    w = many; monkeypatch.setattr(w.engine, "_save", lambda: False)
+    a = come(w, A, "a.zip"); assert links_of(w) == [A] and [x for x, _ in w.vault.reading] == [A, B, C]
+    w.on_analyzed([*a, task(B), task(C)][:1], []); assert links_of(w) == [A] and [x for x, _ in w.adder.pairs()] == [A, B, C]
+
+
+def test_pasted_order_is_kept(many):
+    """自己排過順序時，同一批照貼上的順序排在最後，不管哪個先讀完；使用者移動過的不受影響。"""
+    w = many; w.settings.setValue("manual", True); old = task("https://transfer.it/t/" + "Z" * 12); w.engine.tasks = [old]
+    come(w, C, "c"); come(w, A, "a"); assert links_of(w) == [old.link, A, C]
+    w.engine.tasks.insert(0, w.engine.tasks.pop()); come(w, B, "b"); assert links_of(w) == [C, old.link, A, B]
+
+
+def test_manual_and_timed_batches_do_not_start(many):
+    w = many; w.mode = "manual"; assert come(w, A, "a")[0].state == E.PAUSE and w.engine.tasks[0].held
+    w.mode, w.start_at = "later", time.time() + 999; t = come(w, B, "b")[0]
+    assert t.state == E.PAUSE and t.start_at == w.start_at
+
+
+def test_list_view_is_not_pulled_back(many, monkeypatch):
+    w = many; seen = []; monkeypatch.setattr(w.model, "shows", lambda t: False); monkeypatch.setattr(w, "select_tasks", lambda t: seen.append(t))
+    come(w, A, "a"); come(w, B, "b"); assert len(seen) == 1             # 同一批只切換一次，不會每秒把使用者拉回來
+
+
+def test_auto_batch_tells_the_total(many, monkeypatch):
+    w = many; said = []; monkeypatch.setattr(w, "notice", lambda *a: said.append(a[1])); w.auto = True
+    a = come(w, A, "a.mp4", "b.mp4"); b = come(w, B, "b"); assert not said and len(w.engine.tasks) == 3      # 自動加入的不用選檔案
+    w.on_analyzed([*a, *b, task(C)], []); assert len(said) == 1 and "3 個連結" in said[0] and "4 個檔案" in said[0]
+
+
+def test_not_finished_while_reading(many, monkeypatch):
+    """讀到的先下載完了，其他還在讀：不能說「下載結束」，也不能錯過完成後關機。"""
+    w = many; off = []; monkeypatch.setattr(w, "countdown_off", lambda *a: off.append(1)); w.a_off.setChecked(True); w.last_notice = ""
+    t, = come(w, A, "a"); w.check_finished(); t.state = E.DONE; t.x = "ok"
+    w.check_finished(); w.check_finished(); QApplication.processEvents(); assert not w.last_notice and not off
+    w.engine.tasks, w.cleared = [], 1                                   # 已經自動從清單移除
+    w.check_finished(); w.on_analyzed([t], []); QApplication.processEvents(); w.check_finished(); QApplication.processEvents()
+    assert "1 個檔案已完成" in w.last_notice and off == [1]
+    w.last_notice = ""; w.cleared = 1; w.was_active = True; w.check_finished(); assert not w.last_notice      # 平常自己移除的不算
+
+
+def test_join_question_waits(many, monkeypatch):
+    w = many; seen = []; w.engine.tasks = [task(x="parts")]; monkeypatch.setattr(w.engine, "join_candidates", lambda: seen.append(1) or [])
+    w.offer_join(); assert not seen
+    w.scanning = False; w.offer_join(); assert seen
+
+
+def test_slow_link_does_not_hold_the_others(many, monkeypatch):
+    """用真的讀取流程：一個連結卡住，其他的先加入。"""
+    w, gate = many, threading.Event()
+
+    def files(xh, pw=None):
+        if xh[0] == "B":
+            gate.wait(20)
+        return [{"handle": "h" + xh[0], "key": [0] * 8, "size": 5, "time": 0, "dirs": [], "name": xh[0]}], None
+    monkeypatch.setattr(w.engine.client, "files", files); monkeypatch.setattr(w.engine.client, "info", lambda xh: {})
+    w.adding.setInterval(50); E.Engine.analyze(w.engine, [(A, ""), (B, ""), (C, "")], None, "x")
+
+    def until(ok):
+        end = time.time() + 10
+        while not ok() and time.time() < end:
+            QApplication.processEvents(); time.sleep(.01)
+        assert ok()
+    until(lambda: len(w.engine.tasks) == 2); assert set(links_of(w)) == {A, C} and w.analyzing and [x for x, _ in w.vault.reading] == [B]
+    gate.set(); until(lambda: not w.scanning); assert set(links_of(w)) == {A, B, C} and len(w.engine.tasks) == 3 and not w.vault.reading

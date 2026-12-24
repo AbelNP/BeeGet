@@ -403,9 +403,11 @@ class Engine(QObject):
     links_checked = Signal(dict)     # {連結: (結果, 說明)}，結果為 ok／gone／unknown
     site_changed = Signal()          # 網站回應格式和預期不同
     analyzed = Signal(list, list)    # (任務清單, [(連結, 原因, 種類)]，種類為 password／gone／retry)
+    arrived = Signal(str, list, str)  # 讀完一個連結：(連結, 任務清單, 失敗種類)，整批讀完後 analyzed 仍會給完整的結果
     reading = Signal(int, int, int)  # 讀取連結的進度：(讀完幾個連結, 找到幾個檔案, 幾個正在等待重試)
     changed = Signal()
     _progress = Signal(int, int, int, int)     # (批次, 同 reading)
+    _arrived = Signal(int, str, list, str)     # (批次, 同 arrived)
     _analysis_ready = Signal(int, list, list)  # 背景結果先在主執行緒再次確認批次
     _finished = Signal(object, object, str)     # (任務, 停止旗標, 結果狀態)
     _x_finished = Signal(object)
@@ -466,6 +468,7 @@ class Engine(QObject):
         self.history = {}            # {檔案代碼: [檔名, 大小, 完成時間]}
         self._analysis_ready.connect(self._deliver_analysis, Qt.QueuedConnection)
         self._progress.connect(self._deliver_progress)
+        self._arrived.connect(self._deliver_arrived)
         self._finished.connect(self._on_finished)
         self._x_finished.connect(self._on_extracted)
         self._checked.connect(self._on_checked)
@@ -531,6 +534,8 @@ class Engine(QObject):
                     kind = "password" if code == PASSWORD else "gone" if code in PERMANENT else "retry"
                     errors[i] = (link, explain(e), kind)
                     self._report(e)
+                if scan == self._scan:
+                    self._arrived.emit(scan, link, found[i], errors[i][2] if errors[i] else "")
                 report(done=1, files=len(found[i]))
 
         def work():
@@ -548,6 +553,11 @@ class Engine(QObject):
     def _deliver_progress(self, scan, *state):
         if scan == self._scan and not self.closing.is_set():
             self.reading.emit(*state)
+
+    @Slot(int, str, list, str)
+    def _deliver_arrived(self, scan, *result):
+        if scan == self._scan and not self.closing.is_set():
+            self.arrived.emit(*result)
 
     @Slot(int, list, list)
     def _deliver_analysis(self, scan, tasks, errors):

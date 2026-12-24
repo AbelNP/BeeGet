@@ -25,7 +25,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket, QNetworkInformation
 from PySide6.QtWidgets import (QInputDialog, QApplication, QTextBrowser, QCheckBox, QComboBox, QCompleter, QDateTimeEdit, QDoubleSpinBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,                                QPushButton, QRadioButton, QSpinBox, QSplitter, QStackedWidget,
-                               QStyledItemDelegate, QSystemTrayIcon, QTabWidget, QTableView, QTableWidget, QTableWidgetItem, QTimeEdit,
+                               QSizePolicy, QStyledItemDelegate, QSystemTrayIcon, QTabWidget, QTableView, QTableWidget, QTableWidgetItem, QTimeEdit,
                                QAbstractItemView, QToolBar, QToolTip, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 import extractor
@@ -62,6 +62,7 @@ DAY = 86400
 CLIP_WAIT = 120                 # 複製連結後，幾秒內複製的文字會填入密碼
 METERED_ASK = 100 * 1024**2      # 使用手機流量時，這批檔案超過多大才詢問
 FAT = {"FAT", "FAT16", "FAT32", "VFAT", "MSDOS"}
+ADD_EVERY = 1000                # 讀取連結時，每隔幾毫秒把讀到的加入清單
 CLEAR_AFTER = 10                # 完成後幾秒從清單移除，讓使用者看得到結果
 ACTIONS = {"shutdown": "關機", "sleep": "睡眠", "hibernate": "休眠"}
 AWAY = 300                      # 多久沒有動鍵盤和滑鼠，算是離開電腦
@@ -1911,7 +1912,7 @@ class DayChart(QWidget):
     def __init__(self, stats, span=30):
         super().__init__()
         self.stats = stats
-        self.setMinimumHeight(140)
+        self.setMinimumHeight(110)
         self.setMouseTracking(True)
         self.show_span(span)
 
@@ -2003,22 +2004,26 @@ class Reading:
         box.addSpacing(10); box.addWidget(self.stops[0], 0, Qt.AlignCenter); box.addStretch()
         row = QHBoxLayout(self.strip); row.setContentsMargins(14, 8, 10, 8); row.setSpacing(14)
         row.addWidget(self.title); row.addWidget(self.bars[1], 1); row.addWidget(self.note); row.addWidget(self.stops[1])
+        self.note.setMinimumWidth(1)            # 視窗很窄時可以縮，不要把視窗撐大
         self.strip.hide()
 
-    def show(self, done, total, files, waiting, now):
+    def show(self, done, total, files, added, held, waiting, hint):
+        """added：已加入清單的檔案數；held：幾個連結要等讀完再問；hint：接下來會怎樣。"""
         text = tr("正在讀取連結　{0} / {1}", done, total) if total else ""
-        found = tr("已找到 {0} 個檔案", files) if files else ""
+        found = tr("已加入 {0} 個檔案", added) if added else tr("已找到 {0} 個檔案", files) if files else ""
+        ask = tr("{0} 個連結讀完後需要你確認", held) if held else ""
         retry = tr("{0} 個連結連線不順，正在重試", waiting) if waiting else ""
         self.big.setText(text); self.title.setText(text)
-        self.note.setText(retry or found)
-        self.big_note.setText(tr("，").join(x for x in (found, retry or (tr("讀完就會自動開始下載") if now else tr("讀完就會加入清單"))) if x))
+        self.note.setText(retry or tr("，").join(x for x in (found, ask) if x))
+        self.big_note.setText(tr("，").join(x for x in (found, retry or ask or hint) if x))
         for b in self.bars:
             b.setRange(0, max(total, 1)); b.setValue(done)
 
 
 class HistoryDialog(QDialog):
     """下載過的檔案，可以搜尋；上方顯示統計。"""
-    SIZES = {0: QSize(700, 460), 1: QSize(900, 680)}       # 統計、下載紀錄
+    SIZES = {0: QSize(560, 360), 1: QSize(900, 680)}       # 統計、下載紀錄
+    KEYS = {0: "stats_size", 1: "history_size_1"}         # 記住大小的設定名稱
     ROWS = 1000                         # 一次最多顯示幾筆，太多時請使用者縮小範圍
 
     def __init__(self, parent, engine, tab=1):
@@ -2028,24 +2033,24 @@ class HistoryDialog(QDialog):
         outer = QVBoxLayout(self); outer.setContentsMargins(12, 10, 12, 10)
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs)
-        page = QWidget(); box = QVBoxLayout(page); box.setContentsMargins(14, 10, 14, 10); box.setSpacing(8)
+        page = QWidget(); box = QVBoxLayout(page); box.setContentsMargins(12, 6, 12, 8); box.setSpacing(6)
         self.tabs.addTab(page, tr("統計"))
         self.numbers = []
 
         def cards(title, items):
             col = QVBoxLayout(); col.setSpacing(6)
             col.addWidget(QLabel(title, objectName="section"))
-            line = QHBoxLayout(); line.setSpacing(8)
+            line = QHBoxLayout(); line.setSpacing(6)
             for name, value, note, tip in items:
                 tile = QFrame(objectName="tile"); cell = QVBoxLayout(tile)
-                cell.setContentsMargins(12, 6, 12, 6); cell.setSpacing(0)
+                cell.setContentsMargins(9, 4, 6, 4); cell.setSpacing(0)
                 number = QLabel(value, objectName="number"); tile.setToolTip(tip)
                 cell.addWidget(QLabel(name, objectName="hint")); cell.addWidget(number); cell.addWidget(QLabel(note, objectName="hint"))
                 line.addWidget(tile, 1)
                 self.numbers.append(number)
             col.addLayout(line)
             return col
-        row = QHBoxLayout(); row.setSpacing(24)
+        row = QHBoxLayout(); row.setSpacing(14)
         row.addLayout(cards(tr("下載量"), [(name, human(size), tr("{0} 個檔案", n), "") for name, (n, size) in
                                           zip((tr("今天"), tr("本月"), tr("全部")), engine.totals())]), 3)
         row.addLayout(cards(tr("速度"), [(name, f"{human(v)}/s" if v else "—", tr("本月"), tr("只計算真正在下載的時間"))
@@ -2106,6 +2111,8 @@ class HistoryDialog(QDialog):
         self.b_open.clicked.connect(self.show_file); self.b_del.clicked.connect(self.delete); self.b_all.clicked.connect(self.clear)
         t.doubleClicked.connect(lambda ix: self.edit_purpose() if ix.column() == 1 else self.show_file())
         self.tab = tab
+        parent.settings.remove("history_size_0")            # 以前較大的統計視窗，不再使用
+        self.let_shrink(tab)
         self.resize(self.size_of(tab))
         self.tabs.currentChanged.connect(self.fit)
         self.finished.connect(lambda _: self.keep_size())
@@ -2114,18 +2121,25 @@ class HistoryDialog(QDialog):
 
     def size_of(self, tab):
         """這一頁上次的大小，或預設大小；不超出螢幕。"""
-        size = self.parent().settings.value(f"history_size_{tab}", self.SIZES[tab])
+        size = self.parent().settings.value(self.KEYS[tab], self.SIZES[tab])
         size = size if isinstance(size, QSize) and size.isValid() else self.SIZES[tab]
         return size.boundedTo(self.screen().availableGeometry().size())
 
+    def let_shrink(self, tab):
+        """看統計時，不讓比較寬的下載紀錄把視窗撐大。"""
+        rule = QSizePolicy.Preferred if tab else QSizePolicy.Ignored
+        self.tabs.widget(1).setSizePolicy(rule, rule)
+        self.layout().activate()
+
     def keep_size(self):
-        self.parent().settings.setValue(f"history_size_{self.tab}", self.size())
+        self.parent().settings.setValue(self.KEYS[self.tab], self.size())
 
     def fit(self, tab):
         """切換分頁時換成那一頁的大小，中心位置不變，也不會跑出螢幕。"""
         self.keep_size()
         self.tab = tab
         middle, area = self.geometry().center(), self.screen().availableGeometry()
+        self.let_shrink(tab)
         self.resize(self.size_of(tab))
         spot = middle - self.rect().center()
         self.move(max(area.left(), min(spot.x(), area.right() - self.width())), max(area.top() + 32, min(spot.y(), area.bottom() - self.height())))
@@ -2421,7 +2435,9 @@ class MainWindow(QMainWindow):
         if QNetworkInformation.loadBackendByFeatures(QNetworkInformation.Feature.Metered):
             self.network = QNetworkInformation.instance()
         self.mode = "now"
-        self.read_now, self.read_before = (0, 0, 0), [0, 0]     # 這一批和先前各批的讀取進度
+        self.read_now, self.read_before = (0, 0, 0), [0, 0, 0]  # 這一批和先前各批的讀取進度；第三個是已加入的檔案數
+        self.start_batch([])
+        self.adding = QTimer(self, interval=ADD_EVERY, timeout=self.add_ready)
         self.scanning = False           # 有一批連結正在讀取，或正在確認要不要加入
         self.analyzing = False          # 還在讀取
         self.queue = []                 # 等著讀取的其他批
@@ -2459,6 +2475,7 @@ class MainWindow(QMainWindow):
         self._status()
         engine.analyzed.connect(self.on_analyzed)
         engine.reading.connect(self.on_reading)
+        engine.arrived.connect(self.on_arrived)
         engine.links_checked.connect(self.on_links_checked)
         engine.site_changed.connect(self.on_site_changed)
         self.news.connect(self.on_news)
@@ -2478,6 +2495,7 @@ class MainWindow(QMainWindow):
         self.tray = None
         self.notice_act = None
         self.was_active = False
+        self.finish_late = False        # 已經沒有工作，但還在讀取連結，所以晚一點才通知
         self.round_at = int(time.time())        # 這一輪從什麼時候開始，完成通知用
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray = QSystemTrayIcon(self.windowIcon(), self, toolTip=app_title())
@@ -3205,8 +3223,8 @@ class MainWindow(QMainWindow):
         self.quiet = bool(e.check_links(todo))
 
     def offer_join(self):
-        """不同連結的同名分割檔，問過才合併。"""
-        if self.asking or not any(t.x == "parts" for t in self.engine.tasks) or QApplication.activeModalWidget():
+        """不同連結的同名分割檔，問過才合併。還在讀取連結時先不問，等到齊再說。"""
+        if self.asking or self.scanning or not any(t.x == "parts" for t in self.engine.tasks) or QApplication.activeModalWidget():
             return
         for g in self.engine.join_candidates():
             key = tuple(sorted(t.id for t in g))
@@ -3429,13 +3447,14 @@ class MainWindow(QMainWindow):
 
     def show_scan(self):
         """顯示讀取連結的進度，包括排隊中的批次。"""
-        now = len(self.items or self.unlocking) if self.analyzing else 0
+        now = len(self.ranks) if self.analyzing else 0
         n = now + sum(len(b["items"] or b["unlocking"]) for b in self.queue)
         if not n:
-            self.read_before = [0, 0]
+            self.read_before = [0, 0, 0]
         done, files, waiting = self.read_now if now else (0, 0, 0)
-        before, found = self.read_before
-        self.reading.show(before + done, before + n if n else 0, found + files, waiting, self.mode == "now")
+        before, found, added = self.read_before
+        hint = (tr("讀完就會自動開始下載") if self.asks_first() else tr("讀到的檔案會先開始下載") if self.mode == "now" else tr("讀到的檔案會先加入清單"))
+        self.reading.show(before + done, before + n if n else 0, found + files, added, len(self.held) if now else 0, waiting, hint)
         self.show_page()
 
     def show_page(self):
@@ -3449,20 +3468,99 @@ class MainWindow(QMainWindow):
             self.read_now = state
             self.show_scan()
 
+    def start_batch(self, links):
+        """重設這一批的讀取狀態。"""
+        self.ranks = {link: i for i, link in enumerate(links)}      # {連結: 貼上的順序}
+        self.arrived = {}               # 讀到了，等下一秒處理：{連結: (任務清單, 失敗種類)}
+        self.added, self.held = set(), set()    # 已經加入清單的連結；讀完整批再問的連結
+        self.joined, self.listed = [], []       # 讀取途中加入的任務；讀取途中列出的、需要下載密碼的項目
+
+    def on_arrived(self, link, tasks, kind):
+        if self.analyzing and not self.quitting and kind in ("", "password"):
+            self.arrived[link] = (tasks, kind)
+
+    def asks_first(self):
+        """整批讀完才能決定要不要加入：輸入下載密碼的，以及用手機流量時（要算出總共多大）。"""
+        return bool(self.unlocking) or self.mode == "now" and self.metered()
+
+    def add_ready(self, force=False):
+        """把讀到的連結先加入清單，不用等整批讀完。需要詢問使用者的留到最後，這裡絕對不能跳出視窗。"""
+        if self.quitting or not self.analyzing or not self.arrived or self.asks_first():
+            return
+        if not force and QApplication.activeModalWidget():      # 使用者正在回答別的問題，先不要動清單
+            return
+        ready, self.arrived = self.arrived, {}
+        links = [x for x in self.ranks if x in ready and x in self.items and x not in self.added]
+        locked = [x for x in links if ready[x][1]]
+        plain = [x for x in links if not ready[x][1] and self.no_question(ready[x][0])]
+        self.engine._free.clear()
+        tasks = [t for x in plain for t in ready[x][0]]
+        if any(self.shortage(tasks)[:2]):               # 放不下全部：逐一挑放得下的，其他的最後再問
+            tasks, fit = [], []
+            for x in plain:
+                if not any(self.shortage([*tasks, *ready[x][0]])[:2]):
+                    tasks += ready[x][0]; fit.append(x)
+            plain = fit
+        done = [*plain, *locked]
+        self.held |= set(links) - set(done)
+        if done:
+            for link in done:
+                if self.items[link]:
+                    self.vault.archive[link] = self.items[link]
+            self.listed += self.list_locked(locked, {x for x in locked if link_keys.get(x)})
+            for t in tasks:
+                t.memo = self.purpose
+            if tasks:
+                self.accept_tasks(tasks, asked=True)
+                self.joined += tasks
+                self.read_before[2] += len(tasks)
+            self.added |= set(done)
+            for link in done:
+                link_keys.pop(link, None)
+            if self.engine._save():                     # 清單確定存檔了，才能清除保留的連結
+                for link in done:
+                    del self.items[link]
+                self.keep_reading()
+            self.vault.save()
+        self.show_scan()
+
+    def no_question(self, tasks):
+        """同一個連結的檔案可不可以直接加入，不用問使用者（磁碟空間另外檢查）。"""
+        here = {t.id for t in self.engine.tasks}
+        return (self.takes_all(tasks) and not any(t.exists or t.id in here or t.id in self.engine.history for t in tasks)
+                and not any(t.size >= 4 * GB and file_system(t.folder) in FAT for t in tasks))
+
+    def list_locked(self, links, wrong):
+        """把需要下載密碼的連結列在清單上；wrong：附的密碼不對。回傳新增的項目。"""
+        folder, expiry = self.place
+        new = [t for link in links if (t := self.engine.add_locked(link, folder, expiry, self.mode == "manual", self.start_at))]
+        for t in new:
+            t.memo = self.purpose
+            if t.link in wrong:
+                t.lock = "wrong"
+        if links:
+            self.arrange()
+            self.engine.changed.emit()
+        return new
+
     def scan(self, items):
         """在背景讀取連結；items：[(連結, 下載密碼)]。"""
         self.scanning = self.analyzing = True
+        self.start_batch([link for link, _ in items])
         self.read_now = (0, 0, 0)
         self.show_scan()
+        self.adding.start()
         folder, expiry = self.place
         self.engine.analyze(items, expiry, folder)
 
     def cancel_scan(self):
-        """取消讀取，連同排隊中的。需要密碼的還列在清單上，之後可以再輸入。"""
+        """取消讀取，連同排隊中的。已經讀到、不用詢問的先加入清單。需要密碼的還列在清單上，之後可以再輸入。"""
         if self.quitting or not (self.analyzing or self.queue):
             return
         back = []
         if self.analyzing:
+            self.add_ready(True)
+            self.adding.stop()
             self.engine.cancel_analyze()
             self.scanning = self.analyzing = False
             back.append((self.items, self.draft))
@@ -3902,17 +4000,21 @@ class MainWindow(QMainWindow):
         self.show(); self.raise_(); self.activateWindow()
 
     def check_finished(self):
-        """佇列從有工作變成沒有工作時通知一次；手動暫停不算。"""
+        """佇列從有工作變成沒有工作時通知一次；手動暫停不算。還在讀取連結時不算結束，等讀完再說。"""
         tasks = self.engine.tasks
         active = any(t.state in (RUN, WAIT) or t.x in ("wait", "run") for t in tasks)
         worked, self.engine.worked = self.was_active or self.engine.worked, False      # 一秒內就完成的也算
+        if worked and not active and (self.scanning or self.queue):
+            self.was_active = self.finish_late = True
+            return
+        late, self.finish_late = self.finish_late and not active, False
         paused = any(t.state == PAUSE for t in tasks)
         if worked and not active and paused and self.a_off.isChecked():
             self.last_notice = tr("沒有{0}：{1}", self.action_word, self.blocking())
             self.statusBar().showMessage(self.last_notice, 60000)
             if self.tray:
                 self.pop(tr("沒有{0}", self.action_word), self.blocking())
-        elif worked and not active and not paused and tasks:
+        elif worked and not active and not paused and (tasks or late and self.cleared):     # 等讀取時，下載好的可能已經自動移除
             bad = sum(t.state == FAIL or t.x == "fail" for t in tasks)
             text = tr("{0} 個檔案已完成", self.cleared + sum(t.state == DONE and t.x != 'fail' for t in tasks))
             self.cleared = 0
@@ -3944,8 +4046,12 @@ class MainWindow(QMainWindow):
     def on_analyzed(self, tasks, errors):
         if self.quitting or not self.analyzing:
             return
+        self.add_ready(True)            # 最後一秒讀到的
+        self.adding.stop()
         self.analyzing = False
-        self.read_before = [self.read_before[0] + len(self.items or self.unlocking), self.read_before[1] + len(tasks)]
+        self.read_before[0] += len(self.ranks); self.read_before[1] += len(tasks)
+        tasks = [t for t in tasks if t.link not in self.added]
+        errors = [e for e in errors if e[0] not in self.added]
         self.show_scan()
         # 選檔與警告對話框會運行巢狀事件迴圈；處理完成前禁止另一批覆寫 self.items。
         try:
@@ -3973,25 +4079,20 @@ class MainWindow(QMainWindow):
             self.tell(tr("部分連結無法讀取"), text) if self.auto else QMessageBox.warning(self, tr("部分連結無法讀取"), text)
         for t in tasks:
             t.memo = self.purpose
-        links, note = {t.link for t in tasks}, ""
+        links, note, both = {t.link for t in tasks}, "", [*self.joined, *tasks]
         if tasks and not self.accept_tasks(tasks):
             again += [(link, pw) for link, pw in self.items.items() if link in links]
             note = tr("沒有加入清單，連結還在這裡。不需要的話，按「取消」清除")
-        elif tasks and self.auto:
-            t = tasks[0]
-            self.notice(tr("已自動加入"), tr("{0}（{1} 個檔案）", with_memo(group_title(t) if len(links) == 1 else tr("{0} 個連結", len(links)), t.memo), len(tasks)))
-        folder, expiry = self.place
-        new = [self.engine.add_locked(link, folder, expiry, self.mode == "manual", self.start_at) for link in locked]
-        for t in filter(None, new):
-            t.memo = self.purpose
-            if t.link in wrong:
-                t.lock = "wrong"
-        if locked:
-            self.arrange()
-            self.engine.changed.emit()
-            if new := [t for t in new if t]:
-                self.select_tasks(new)
-            self.statusBar().showMessage(tr("有 {0} 個連結需要下載密碼，請按清單上的「輸入密碼」", len(locked)), 60000)
+        elif both and self.auto:
+            t, n = both[0], len({t.link for t in both})
+            self.notice(tr("已自動加入"), tr("{0}（{1} 個檔案）", with_memo(group_title(t) if n == 1 else tr("{0} 個連結", n), t.memo), len(both)))
+        new = self.list_locked(locked, wrong)
+        if tasks and not note:
+            self.read_before[2] += len(tasks)
+        if new := [t for t in [*self.listed, *new] if t in self.engine.tasks]:
+            self.select_tasks(new)
+        if n := len(new) or len(locked):
+            self.statusBar().showMessage(tr("有 {0} 個連結需要下載密碼，請按清單上的「輸入密碼」", n), 60000)
         # 任務可能已進入記憶體，但尚未寫到 tasks.json；先落盤才可清除 reading。
         if not self.engine._save():
             again = list(self.items.items())
@@ -4007,9 +4108,13 @@ class MainWindow(QMainWindow):
             self.settings.remove("draft")
             self.vault.save()
 
+    def takes_all(self, tasks):
+        """不用問要下載哪些檔案。"""
+        return len(tasks) < 2 or self.auto or self.engine.one_set(tasks) or not self.settings.value("pick", True, bool)
+
     def choose(self, tasks):
         """讓使用者勾選檔案；取消則回傳空清單。"""
-        if len(tasks) < 2 or self.auto or self.engine.one_set(tasks) or not self.settings.value("pick", True, bool):
+        if self.takes_all(tasks):
             return tasks
         d = PickDialog(self, tasks, self.shortage, self.engine.reserve)
         ok = d.exec() == QDialog.Accepted
@@ -4077,18 +4182,22 @@ class MainWindow(QMainWindow):
                 t.look_at_disk()
         return tasks
 
-    def accept_tasks(self, tasks):
-        """確認後加入清單。使用者按了取消時回傳 False，連結要還給他。"""
+    def accept_tasks(self, tasks, asked=False):
+        """確認後加入清單。使用者按了取消時回傳 False，連結要還給他。asked：已經檢查過，不用再詢問。"""
         busy = {t.id for t in self.engine.tasks if t.state != DONE}
         tasks = [t for t in tasks if t.id not in busy]
         if not tasks:
             self.statusBar().showMessage(tr("這些檔案都已經在清單裡了"), 8000)
             return True
-        for step in (self.choose, self.duplicates, self.separate, self.check_big, self.check_space, self.check_metered):
+        for step in (self.separate,) if asked else (self.choose, self.duplicates, self.separate, self.check_big, self.check_space, self.check_metered):
             tasks = step(tasks)
             if not tasks:                       # 略過所有下載過的檔案，不算取消
                 return step == self.duplicates and tasks is not None
-        self.engine.tasks += tasks          # 先排好順序再開始，先到期的才會先下載
+        for t in tasks:                     # 先排好順序再開始，先到期的才會先下載
+            at, rank = len(self.engine.tasks), self.ranks.get(t.link, -1)
+            while at and self.ranks.get(self.engine.tasks[at - 1].link, -1) > rank:     # 同一批的照貼上的順序，不管哪個先讀完
+                at -= 1
+            self.engine.tasks.insert(at, t)
         if self.settings.value("manual", False, bool):
             self.arrange()                  # 使用者自己排過順序，新的放在最後
         else:
@@ -4101,7 +4210,7 @@ class MainWindow(QMainWindow):
         self.engine.admit(tasks, self.mode == "now")
         self.on_second()
         self.model.refresh()
-        if not any(self.model.shows(t) for t in tasks):   # 停在別的分類或正在搜尋時，要看得到剛加入的
+        if not (asked and self.joined) and not any(self.model.shows(t) for t in tasks):   # 同一批只切換一次；停在別的分類或正在搜尋時，要看得到剛加入的
             self.select_tasks(tasks)
         return True
 

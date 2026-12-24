@@ -88,9 +88,9 @@ Move the mouse over it to pause it. If it covers the password you want to copy, 
 
 Links already in the list are left out, and the window shows which ones. To download them again, click "Add anyway and download again".
 
-### The bottom of the window keeps saying "Reading N links"
+### The window keeps saying "Reading links"
 
-BeeGet tries several times when the site cannot be reached, for up to about two minutes per link. Click "Cancel" to stop. The links go back to the "Add downloads" window.
+BeeGet tries several times when the site cannot be reached, for up to about two minutes per link. Files from the other links are added in the meantime. Click "Cancel" to stop. Links not added yet go back to the "Add downloads" window.
 
 ### The password is not filled in when I copy it
 
