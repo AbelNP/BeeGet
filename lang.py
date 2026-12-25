@@ -38,6 +38,13 @@ EN = {
     "壓縮檔裡的檔案太多，無法確認內容，沒有解壓縮": "The archive has too many files to check, so it was not extracted", "略過 {0} 個損壞的項目": "Skipped {0} damaged entries",
     "「{0}」可能包含巨集，巨集可以執行程式，可能傷害電腦。\n只有確定來源可靠時才開啟，而且不要隨便按「啟用內容」。要開啟嗎？":
         "“{0}” may contain macros, which can run programs and harm your computer.\nOpen it only if you trust the source, and don’t click “Enable Content” without checking. Open it?",
+    # ---- 密碼不對的提醒
+    "密碼不對": "Wrong password", "更新密碼": "Update password", "先下載，之後再說": "Keep downloading, decide later", "取消下載": "Cancel download", "輸入正確的密碼": "Enter the correct password",
+    "下載會繼續進行，不用重新下載。現在就可以換成正確的密碼，或取消下載。": "The download continues; nothing has to be downloaded again. You can enter the correct password now, or cancel the download.",
+    "從清單移除，並刪除下載到一半的檔案。30 秒內可以復原": "Removes it from the list and deletes the partial file. You can undo this for 30 seconds",
+    "已下載 {0}%，{1}": "{0}% downloaded, {1}", "{0} 個檔案需要解壓縮密碼": "{0} files need an archive password", "{0} 個檔案的解壓縮密碼不對": "Wrong archive password for {0} files",
+    "還有 {0} 個，處理完上面的就會列出來": "{0} more will be listed after these", "✓ 密碼正確": "✓ Correct password", "還是不對，請再確認": "Still wrong. Please check it", "已更新解壓縮密碼，檢查正確": "Archive password updated and checked",
+    "RAR5 可以提早檢查密碼。下載會繼續，現在就可以按「輸入密碼」換掉。": "RAR5 passwords can be checked early. The download continues; click “Enter password” to change it now.", "目前：{0}": "Now: {0}",
     # ---- 狀態的意思
     "下載好了，正在檢查檔案有沒有損壞。不會用到網路，檔案越大需要越久。": "Downloaded. Checking that the file is not damaged. This does not use the network; larger files take longer.",
     "下載好了，等其他檔案驗證或解壓縮完就會開始。輪流做比同時做快。": "Downloaded. Starts after other files are verified or extracted. Taking turns is faster than doing both at once.",

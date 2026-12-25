@@ -121,7 +121,7 @@ def test_wrong_password_is_found_while_downloading(window, monkeypatch, rars, tm
     e.early_passwords(); spin(lambda: t.pw_bad); assert t.pw_bad == "none" and len(said) == 1 and "需要" in said[0][0]
     window.vault.archive[A] = "bad"; e.forget_checks(); e.early_passwords(); spin(lambda: t.pw_bad); assert t.pw_bad == "wrong" and "不對" in said[1][0]
     window.on_second(); assert "names.part1.rar" in window.s_pw.text()
-    monkeypatch.setattr(M, "ask_secret", lambda *a: "pw 1"); window.fix_password(); assert t.pw_bad == "" and window.vault.unzip[t.id] == "pw 1"
-    e.early_passwords(); spin(lambda: t.pw_bad); assert t.pw_bad == "ok" and len(said) == 2; window.on_second(); assert not window.s_pw.text()
+    window.fix_password(); box = window.pw_box; assert box.isVisible(); box.rows[t][2].setText("bad2"); box.ok.click(); assert t.pw_bad == "wrong" and "還是不對" in box.rows[t][3].text()
+    box.rows[t][2].setText(" pw 1 "); box.ok.click(); assert t.pw_bad == "ok" and window.vault.unzip[t.id] == "pw 1" and len(said) == 2; window.on_second(); assert not window.s_pw.text()
     t.pw_bad = ""; window.vault.unzip.clear(); window.vault.archive.clear(); window.vault.common = ["x", "pw 1"]; e.early_passwords(); spin(lambda: t.pw_bad); assert t.pw_bad == "ok"     # 常用密碼也會試
-    t.pw_bad = ""; t.part.unlink(); spin(lambda: e.early_passwords() or t.pw_bad); assert t.pw_bad == "ok" and not e.pw_busy          # 讀不到就不判斷，不能誤報
+    t.pw_bad = t.rar = ""; t.part.unlink(); spin(lambda: e.early_passwords() or t.pw_bad); assert t.pw_bad == "ok" and not e.pw_busy          # 讀不到就不判斷，不能誤報

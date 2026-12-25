@@ -13,7 +13,7 @@ A Windows download manager for [transfer.it](https://transfer.it). Copy a link t
 - **Download queue**: 1 to 20 files at a time; the next one starts when one finishes. Drag files to change the order, or click a column heading to sort
 - **Grouped by link**: files from the same link are shown together with their combined progress; collapse or expand them all in one click
 - **Clipboard detection**: copying a transfer.it link opens the add window, and the next text you copy is filled in as the archive password. Nothing downloads until you confirm
-- **Early password check**: RAR5 archives are checked as soon as they start downloading, so you know right away if the password is wrong
+- **Early password check**: RAR5 archives are checked right after you add them, before the download finishes. If the password is wrong, a window opens so you can correct it or cancel the download
 - **Duplicate check**: asks before adding a file that has the same name and size as one you already have
 - **One password for many links**: copy several links at once, then copy or type the password a single time
 - **Download again**: right-click a damaged or deleted file to fetch it again; the old file is replaced only after the new one is verified

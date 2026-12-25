@@ -105,6 +105,20 @@ class Busy(Quota):
     """網站回應要求太頻繁（HTTP 429，或 503 並指定時間）。"""
 
 
+def text_of(lock):
+    """extractor.rar_lock 的結果存成文字；沒有加密或看不出來是「-」。"""
+    return ":".join((str(lock[0]), lock[1].hex(), lock[2].hex())) if lock else "-"
+
+
+def lock_of(text):
+    try:
+        power, salt, check = text.split(":")
+        lock = int(power), bytes.fromhex(salt), bytes.fromhex(check)
+        return lock if 0 <= lock[0] <= 20 and len(lock[1]) == 16 and len(lock[2]) == 8 else None
+    except (ValueError, AttributeError):
+        return None
+
+
 class Turns:
     """大量讀寫硬碟的工作輪流做：同一顆硬碟一次只有一件，不同硬碟可以同時。
 
@@ -370,6 +384,7 @@ class Task:
     old: str = ""                    # 換下來的舊檔案，等主執行緒移到資源回收筒
     pw_bad: str = ""                 # 下載途中先驗證密碼的結果：wrong（不對）、none（需要密碼但沒有）、ok，空字串是還沒驗證或無法判斷
     x_want: str = ""                 # 重新下載時選的：yes（完成後解壓縮）、no（不要）；空字串照選項
+    rar: str = ""                    # 從開頭讀到的加密資料，見 text_of；空字串是還沒讀過
     # 解壓縮狀態：空字串、parts（等分割檔）、wait、run、ok、skip、hold（等空間）、fail
     x: str = ""
     x_note: str = ""
@@ -382,13 +397,15 @@ class Task:
     checking: bool = False           # 下載好了，正在驗證或等著驗證；不占用下載名額
     v_pct: int = 0
     pw_tries: int = 0
+    pw_told: bool = False            # 已經跳出視窗提醒過，使用者選了之後再說
+    peeks: int = 0                   # 先抓開頭失敗了幾次
     toil: float = 0.0                # 這次驗證或解壓縮已經做了幾秒，不含暫停；用來估計還要多久
     rush: bool = False               # 使用者按了「立即下載」，比清單順序優先
     fresh: bool = False              # 剛完成，還沒在「已完成」看過
 
     SAVED = ("link", "xh", "handle", "key", "size", "folder", "parts", "token", "expiry", "uploaded", "state",
              "x", "x_note", "x_dir", "x_need", "held", "start_at", "join",
-             "title", "bare", "batch", "lock", "fail", "warned", "x_why", "memo", "message", "x_own", "swap", "x_want", "ended", "x_unsure", "fresh")
+             "title", "bare", "batch", "lock", "fail", "warned", "x_why", "memo", "message", "x_own", "swap", "x_want", "ended", "x_unsure", "fresh", "rar")
     X_TEXT = {"parts": "等其他分割檔", "wait": "等待解壓縮", "ok": "已解壓縮", "skip": "未解壓縮", "hold": "等待空間"}
 
     @property
@@ -397,6 +414,12 @@ class Task:
 
     @property
     def status(self):
+        if self.alarm:
+            return tr("密碼不對") if self.pw_bad == "wrong" else tr("需要解壓縮密碼")
+        return self.plain_status
+
+    @property
+    def plain_status(self):
         if self.state == DONE and self.x:
             if self.x == "run":             # WinRAR 視窗版不會回報進度
                 return tr("解壓縮 {0}%", self.x_pct) if self.x_pct else tr("解壓縮中")
@@ -415,6 +438,12 @@ class Task:
     def hopeless(self):
         """連結已經失效或沒有權限，重試也沒用。"""
         return self.state == FAIL and any(self.fail in (x, tr(x)) for x in HOPELESS)
+
+    @property
+    def alarm(self):
+        """還沒解壓縮就知道密碼不行：狀態要改成紅字。"""
+        return self.pw_bad in ("wrong", "none") and not self.lock and (
+            self.state in (RUN, WAIT, PAUSE) or self.state == DONE and self.x in ("parts", "wait", "hold"))
 
     @property
     def work_left(self):
@@ -537,6 +566,8 @@ class Engine(QObject):
         self.x_begin = self.x_ended = 0.0       # 最近一組開始、結束的時間，用來計算休息
         self._free, self._asking = {}, set()    # 可用空間的快取，和正在背景更新的磁碟
         self.turns, self.x_turn = Turns(), None
+        self.peeked = 0
+        self.peeking, self.peek_at = False, 0.0     # 正在先抓檔案開頭；最早什麼時候可以再抓
         self.pw_turn = 0                        # 密碼有變動就加一，見 early_passwords
         self.last_lap = False                   # 做完目前的驗證和解壓縮就要結束，不再開始新的
         self.unwanted, self.keep_unwanted = set(), lambda: None      # 使用者刪掉、不再建議的用途，和存檔的方法（由主視窗提供）
@@ -1156,49 +1187,109 @@ class Engine(QObject):
                 and (self.unzip["scope"] == "all" or bool(self.passwords_for(t)[0])))
 
     def forget_checks(self):
-        """密碼可能換過了，重新驗證先前不對的。"""
+        """密碼可能換過了，全部重新驗證。讀過的加密資料還留著，所以很快。"""
         self.pw_turn += 1
         for t in self.tasks:
-            t.pw_tries = 0
-            if t.pw_bad in ("wrong", "none"):
-                t.pw_bad = ""
+            t.pw_tries, t.pw_bad = 0, ""
 
     def early_passwords(self):
-        """RAR5 剛開始下載就先驗證密碼，不對可以馬上換，不用等全部下載完。一次驗證一個。"""
-        if self.pw_busy or not self.unzip["on"]:
+        """RAR5 不用等下載完就能驗證密碼。每秒執行一次，一次處理一個。
+
+        加入清單後就先抓開頭的 64 KB 來看，使用者還在電腦前就知道密碼對不對；抓不到的，等開始下載後再從暫存檔讀。
+        """
+        if not self.unzip["on"]:
             return
         for t in self.tasks:
-            if t.pw_bad or t.state not in (RUN, DONE) or t.state == DONE and t.x != "parts" or t.done < min(t.size, PW_HEAD) or not extractor.is_rar(t.name):
+            if self.pw_busy and self.peeking:
+                return
+            if t.pw_bad or t.lock or t.state not in (RUN, WAIT, PAUSE, DONE) or t.state == DONE and t.x != "parts" or not extractor.is_rar(t.name):
                 continue
             v = extractor.volume_of(t.name)
             if not v or (v[1] or 1) != 1 or not self.will_extract(t):
                 continue
-            own, common = self.passwords_for(t)
-            own = [p for o in self.group_of(t) for p in self.passwords_for(o)[0]] or own
-            tries, path = list(dict.fromkeys([*own, *common])), t.path if t.state == DONE else t.part
+            here = t.done >= min(t.size, PW_HEAD) and t.size
+            if t.rar or here:
+                if not self.pw_busy:
+                    self._check_password(t)
+            elif t.state in (WAIT, PAUSE) and not self.peeking and t.peeks < 3 and time.monotonic() >= self.peek_at and not self.offline and self.quota_until <= time.time():
+                self._look_ahead(t)
 
-            def work(path=path, tries=tries):
+    def _check_password(self, t):
+        own, common = self.passwords_for(t)
+        own = [p for o in self.group_of(t) for p in self.passwords_for(o)[0]] or own
+        tries, path, known = list(dict.fromkeys([*own, *common])), t.path if t.state == DONE else t.part, t.rar
+
+        def work():
+            lock = lock_of(known) if known else None
+            if not known:
                 with open(long_path(path), "rb") as f:
                     lock = extractor.rar_lock(f.read(PW_HEAD))
-                if not lock:
-                    return "ok"                     # 沒有加密，或看不出來：等解壓縮時再說
-                return "ok" if any(extractor.rar_opens(lock, p) for p in tries) else "wrong" if tries else "none"
+            if not lock:
+                return "ok", text_of(lock)          # 沒有加密，或看不出來：等解壓縮時再說
+            every = [*tries, *(p.split()[0] for p in own if len(p.split()) > 1)]       # 解壓縮時也會試第一段
+            return "ok" if any(extractor.rar_opens(lock, p) for p in every) else "wrong" if own else "none", text_of(lock)
 
-            def then(result, t=t, tries=tries):
-                self.pw_busy = False
-                if t not in self.tasks or turn != self.pw_turn:     # 檢查途中移除了，或換了密碼：這次的結果不算
-                    return
-                if not isinstance(result, str):                     # 剛好在改名，或被防毒軟體占用：再試幾次就好
-                    t.pw_tries += 1
-                    t.pw_bad = "ok" if t.pw_tries >= 5 else ""
-                    return
-                t.pw_bad = result
-                if t.pw_bad in ("wrong", "none"):
-                    t.say(tr("先檢查了密碼：不對，請重新輸入") if tries else tr("先檢查了壓縮檔：需要解壓縮密碼，請輸入"))
-                    self.bad_password.emit(t)
-            self.pw_busy, turn = True, self.pw_turn
-            self.ask(work, then)
-            return
+        def then(result):
+            self.pw_busy = False
+            if t not in self.tasks or turn != self.pw_turn:     # 檢查途中移除了，或換了密碼：這次的結果不算
+                return
+            if not isinstance(result, tuple):                   # 剛好在改名，或被防毒軟體占用：再試幾次就好
+                t.pw_tries += 1
+                t.pw_bad = "ok" if t.pw_tries >= 5 else ""
+                return
+            t.pw_bad, t.rar = result
+            if t.pw_bad in ("wrong", "none"):
+                t.say(tr("先檢查了密碼：不對，請重新輸入") if own else tr("先檢查了壓縮檔：需要解壓縮密碼，請輸入"))
+                self.bad_password.emit(t)
+        self.pw_busy, turn = True, self.pw_turn
+        self.ask(work, then)
+
+    def _look_ahead(self, t):
+        """還沒開始下載的，先抓開頭一小段。"""
+        def then(result):
+            self.peeking = False
+            self.peeked += 1
+            self.peek_at = time.monotonic() + (1 if self.peeked < 20 else 3)       # 清單很長時慢一點，不要太頻繁
+            if isinstance(result, bytes):
+                t.rar = text_of(extractor.rar_lock(result))
+            elif isinstance(result, Quota):
+                self.peek_at = time.monotonic() + 600           # 額度用完：晚一點再試，不算失敗
+            else:
+                t.peeks += 1                                    # 抓不到也沒關係，開始下載後還會再檢查
+                self.peek_at = time.monotonic() + 30
+        self.peeking = True
+        self.ask(lambda: self._head(t), then)
+
+    def _head(self, t):
+        """檔案開頭的 PW_HEAD 位元組，已解密。下載方式和 _open 相同。"""
+        want, quota, error = min(t.size, PW_HEAD), None, None
+        for n in range(ROUTES):
+            try:
+                url, plain = self.client.source(t.xh, t.handle, t.token, (t.route + n) % ROUTES, t.parts[-1])
+                with self.http.stream("GET", url, headers={"Accept-Encoding": "identity", "Range": f"bytes=0-{want - 1}"}) as r:
+                    if r.status_code == 509:
+                        quota = Quota(QUOTA_WAIT)
+                        continue
+                    if r.status_code == 429:
+                        raise Quota(QUOTA_WAIT)
+                    r.raise_for_status()
+                    data = bytearray()
+                    for chunk in r.iter_raw(16 * 1024):
+                        data += chunk
+                        if len(data) >= want or self.closing.is_set():
+                            break
+            except SiteError as e:
+                if e.code == QUOTA:
+                    quota = Quota(QUOTA_WAIT)
+                error = e
+                continue
+            except httpx.HTTPError as e:
+                error = e
+                continue
+            if len(data) >= want:
+                data = bytes(data[:want])
+                return data if plain else decryptor(t.key, 0).decrypt(data)
+        raise quota or error or OSError("no data")
 
     def room_for_all(self):
         """整份清單放不放得下：(磁碟, 需要, 可用, 照順序放得下幾個檔案, 共幾個檔案)；都放得下就是 None。"""
@@ -1443,6 +1534,7 @@ class Engine(QObject):
                     self._number(g[0])
         for t in tasks:
             t.swap, t.x_want = True, "yes" if unzip else "no"
+            t.rar, t.peeks = "", 0
             t.x = t.x_note = t.x_why = t.x_dir = t.fail = t.note = t.old = t.pw_bad = ""
             t.x_own, t.x_need, t.x_pct, t.x_tried, t.kept, t.held, t.start_at = False, 0, 0, 0, False, False, None
             try:
@@ -1925,6 +2017,8 @@ class Engine(QObject):
                 and all(isinstance(x, str) for x in (t.link, t.xh, t.handle, t.folder, t.x, t.memo, t.message))):
             raise ValueError("bad fields")
         t.message = unlock_text(t.message)
+        if t.rar != "-" and not lock_of(t.rar):
+            t.rar = ""
         t.log = [(float(ts), note_of(t.message) if text == NOTE else str(text)) for ts, text in d.get("log", [])
                  if text != NOTE or t.message][-KEEP_LOG:]
         if "held" not in d and t.state == PAUSE:

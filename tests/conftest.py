@@ -24,6 +24,9 @@ def same_computer(monkeypatch, request):
     if "registry" not in request.node.name:
         monkeypatch.setattr(system, "allowed", lambda action: True)
     monkeypatch.setattr(system, "winget", lambda: "")
+    import engine
+    if "look_ahead" not in request.node.name:       # 其他測試不要為了先檢查密碼而連線
+        monkeypatch.setattr(engine.Engine, "_look_ahead", lambda self, t: None)
 
 
 @pytest.fixture(autouse=True)

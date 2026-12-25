@@ -118,9 +118,9 @@ def test_early_check_ignores_stale_and_retries_errors(window, monkeypatch, tmp_p
     e.early_passwords(); waiting.pop()(OSError("占用"))
     assert t.pw_bad == "ok"                             # 一直讀不到就算了，等解壓縮時再說
     t.pw_bad = ""
-    e.early_passwords(); e.forget_checks(); waiting.pop()("wrong")
+    e.early_passwords(); e.forget_checks(); waiting.pop()(("wrong", "-"))
     assert t.pw_bad == "" and not told                  # 途中換了密碼，舊的結果不算
-    e.early_passwords(); e.tasks = []; waiting.pop()("wrong")
+    e.early_passwords(); e.tasks = []; waiting.pop()(("wrong", "-"))
     assert not told and not e.pw_busy
 
 

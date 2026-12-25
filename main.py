@@ -39,7 +39,7 @@ import sound
 import system
 import theme
 import updates
-from engine import blocked, trash, DONE, FAIL, GB, PAUSE, RUN, UNDO_FOR, full_row, WAIT, Engine, there, when_text
+from engine import blocked, lock_of, trash, DONE, FAIL, GB, PAUSE, RUN, UNDO_FOR, full_row, WAIT, Engine, there, when_text
 from lang import tr
 from taskbar import NORMAL, PAUSED, Taskbar
 from theme import c as color, icon
@@ -328,7 +328,7 @@ def matches(t, state):
 
 def color_of(t):
     """顏色名稱。"""
-    return X_COLOR[t.x] if t.state == DONE and t.x else "amber" if t.lock and t.state != FAIL or t.note in ("等待空間", "等待額度") else STATE_COLOR[t.state]
+    return "red" if t.alarm else X_COLOR[t.x] if t.state == DONE and t.x else "amber" if t.lock and t.state != FAIL or t.note in ("等待空間", "等待額度") else STATE_COLOR[t.state]
 
 
 STATE_ICON = {RUN: "play", DONE: "check", FAIL: "fail", PAUSE: "pause", WAIT: "clock"}
@@ -366,6 +366,7 @@ class Group:
     folder = property(lambda self: self.whole[0].folder)
     uploaded = property(lambda self: self.whole[0].uploaded)
     work_left = property(lambda self: next((x for t in self.whole if (x := t.work_left) is not None), None))
+    alarm = property(lambda self: any(t.alarm for t in self.whole))
     ended = property(lambda self: max((t.ended for t in self.whole if t.ended), default=None))
     expiry = property(lambda self: min((t.expiry for t in self.whole if t.expiry), default=None))
 
@@ -393,12 +394,14 @@ class Group:
     def status(self):
         n = sum(t.state == DONE for t in self.whole)
         bad = sum(t.state == FAIL or t.x == "fail" for t in self.whole)
+        if not bad and self.alarm:
+            return next(t.status for t in self.whole if t.alarm)
         return tr("{0} 個失敗", bad) if bad else tr("完成 {0}/{1}", n, len(self.whole)) if n < len(self.whole) else next(
             t.status for t in self.whole if t.x == self.x and t.x_pct == (self.x_pct if self.x == "run" else t.x_pct)) if self.x else tr("已完成")
 
     @property
     def color(self):
-        return "red" if any(t.state == FAIL or t.x == "fail" for t in self.whole) else X_COLOR[self.x] if self.x else STATE_COLOR[self.state]
+        return "red" if self.alarm or any(t.state == FAIL or t.x == "fail" for t in self.whole) else X_COLOR[self.x] if self.x else STATE_COLOR[self.state]
 
 
 def units(tasks, grouped):
@@ -761,6 +764,8 @@ X_MEANING = {
 
 def meaning(t):
     """滑鼠移到狀態上時，用一句話說明意思。"""
+    if t.alarm:
+        return tr("RAR5 可以提早檢查密碼。下載會繼續，現在就可以按「輸入密碼」換掉。") + ("" if isinstance(t, Group) else "\n" + tr("目前：{0}", t.plain_status))
     if t.state == DONE:
         return tr("解開的檔案在：{0}", t.x_dir) if t.x == "ok" and t.x_dir else tr(X_MEANING[t.x]) if t.x in X_MEANING else ""
     if t.state == PAUSE and t.start_at:
@@ -770,6 +775,8 @@ def meaning(t):
 
 def remedy(t):
     """失敗時可以直接做的事：password（輸入密碼）、retry（重試）或空字串。"""
+    if t.alarm:
+        return "password"
     if isinstance(t, Group):
         return ""
     if t.lock and t.state != FAIL:
@@ -3164,6 +3171,106 @@ class LeftoverDialog(QDialog):
         self.ok.setEnabled(bool(got))
 
 
+class PasswordDialog(QDialog):
+    """提早發現解壓縮密碼不對：馬上告訴使用者。不擋住其他視窗，下載照常繼續；好幾個檔案合在同一個視窗。"""
+    MOST = 6
+
+    def __init__(self, window):
+        super().__init__(window, Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)      # 使用者可能正在別的地方打字
+        self.window_, self.rows = window, {}
+        box = QVBoxLayout(self); box.setContentsMargins(22, 18, 22, 16); box.setSpacing(12)
+        self.title = QLabel(objectName="emptyTitle"); box.addWidget(self.title)
+        box.addWidget(QLabel(tr("下載會繼續進行，不用重新下載。現在就可以換成正確的密碼，或取消下載。"), objectName="hint", wordWrap=True))
+        self.list = QVBoxLayout(); self.list.setSpacing(10); box.addLayout(self.list)
+        self.more = QLabel(objectName="hint"); box.addWidget(self.more)
+        self.ok = QPushButton(tr("更新密碼"), default=True); self.ok.clicked.connect(self.update_all)
+        later = QPushButton(tr("先下載，之後再說")); later.setAutoDefault(False); later.clicked.connect(self.reject)
+        row = QHBoxLayout(); row.addStretch(); row.addWidget(self.ok); row.addWidget(later); box.addLayout(row)
+        self.queue = []
+        self.setMinimumWidth(640)
+
+    def add(self, tasks):
+        self.queue += [t for t in tasks if t not in self.queue and t not in self.rows]
+        self.tidy()
+
+    def make(self, t):
+        w = QWidget(); g = QGridLayout(w); g.setContentsMargins(0, 0, 0, 0); g.setHorizontalSpacing(10); g.setVerticalSpacing(2)
+        name = QLabel(t.name, textFormat=Qt.PlainText); f = name.font(); f.setBold(True); name.setFont(f)
+        name.setMinimumWidth(1); name.setToolTip(t.name)
+        info, edit, said = QLabel(objectName="hint"), QLineEdit(placeholderText=tr("輸入正確的密碼")), QLabel()
+        hide_text(edit); edit.setFixedWidth(210); edit.returnPressed.connect(self.update_all)
+        stop = QPushButton(tr("取消下載")); stop.setAutoDefault(False); stop.setToolTip(tr("從清單移除，並刪除下載到一半的檔案。30 秒內可以復原"))
+        stop.clicked.connect(lambda: self.cancel(t))
+        g.addWidget(name, 0, 0); g.addWidget(info, 1, 0); g.addWidget(edit, 0, 1); g.addWidget(said, 1, 1); g.addWidget(stop, 0, 2)
+        g.setColumnStretch(0, 1)
+        self.list.addWidget(w)
+        self.rows[t] = w, info, edit, said
+
+    def needed(self, t):
+        return t in self.window_.engine.tasks and t.pw_bad in ("wrong", "none") and (t.alarm or t.x in ("run", "fail"))
+
+    def tidy(self):
+        """拿掉已經處理好的，補上還沒列出來的；都沒有了就關閉。"""
+        for t in [t for t in self.rows if not self.needed(t) and not self.rows[t][3].property("good")]:
+            self.drop(t)
+        self.queue = [t for t in self.queue if self.needed(t)]
+        while self.queue and len(self.rows) < self.MOST:
+            self.make(self.queue.pop(0))
+        for t, (_, info, *_rest) in self.rows.items():
+            info.setText(tr("已下載 {0}%，{1}", t.done * 100 // t.size if t.size else 0, human(t.size)))
+        n = len(self.rows) + len(self.queue)
+        none = all(t.pw_bad == "none" for t in (*self.rows, *self.queue))
+        self.setWindowTitle(tr("需要解壓縮密碼") if none else tr("解壓縮密碼不對"))
+        self.title.setText((tr("{0} 個檔案需要解壓縮密碼", n) if none else tr("{0} 個檔案的解壓縮密碼不對", n)) if n > 1 else self.windowTitle())
+        self.more.setText(tr("還有 {0} 個，處理完上面的就會列出來", len(self.queue)) if self.queue else ""); self.more.setVisible(bool(self.queue))
+        if not n:
+            self.hide()
+
+    def drop(self, t):
+        w = self.rows.pop(t)[0]
+        self.list.removeWidget(w); w.hide(); w.deleteLater()
+        QTimer.singleShot(0, self, lambda: self.resize(self.width(), self.sizeHint().height()))
+
+    def update_all(self):
+        """馬上檢查。對了一個，其他沒填的也用同一個試試看。"""
+        typed = {t: trim(r[2].text()) for t, r in self.rows.items() if r[2].text().strip()}
+        right = []
+        for t, (_, _, edit, said) in list(self.rows.items()):
+            if said.property("good"):
+                continue
+            tries = [typed[t]] if t in typed else []
+            lock = lock_of(t.rar)
+            hit = next((x for x in (tries or list(typed.values())) if lock and extractor.rar_opens(lock, x)), None)
+            if hit is not None:
+                self.window_.new_password(t, hit); right.append(t)
+                edit.setText(hit); edit.setEnabled(False)
+                said.setText(tr("✓ 密碼正確")); theme.tint(said, "green"); said.setProperty("good", True)
+            elif tries:
+                said.setText(tr("還是不對，請再確認")); theme.tint(said, "red"); edit.setFocus(); edit.selectAll()
+        if right:
+            QTimer.singleShot(1500, self, lambda: self.done_with(right))
+
+    def done_with(self, tasks):
+        for t in tasks:
+            if t in self.rows:
+                self.drop(t)
+        self.tidy()
+
+    def cancel(self, t):
+        self.window_.take_off(self.window_.engine.group_of(t), True)
+        self.window_.refresh()
+        self.tidy()
+
+    def reject(self):
+        for t in (*self.rows, *self.queue):
+            t.pw_told = True                    # 這次開啟不再跳出，清單上仍然是紅字
+        for t in list(self.rows):
+            self.drop(t)
+        self.queue = []
+        super().reject()
+
+
 class KeysDialog(QDialog):
     """快速鍵一覽（F1）。"""
 
@@ -3429,6 +3536,7 @@ class MainWindow(QMainWindow):
         self.quiet = False              # 這次檢查連結是程式自己做的，只在失效時通知
         self.next_check = time.time() + 300
         self.next_remind = self.next_disk = self.next_bar = 0
+        self.pw_box, self.pw_wait = None, []        # 密碼不對的提醒視窗，和還沒跳出來的檔案
         self.tray_pct = None
         self.asking_disk = False            # 正在背景查詢可用空間
         self.saved_quota = 0.0
@@ -4055,7 +4163,7 @@ class MainWindow(QMainWindow):
         if what == "retry":
             self.unzip_now() if t.state == DONE else self.engine.start([t])
         else:
-            QTimer.singleShot(0, self.enter_password if t.lock else self.unzip_password)       # 等滑鼠事件結束再開視窗
+            QTimer.singleShot(0, self.enter_password if t.lock else (lambda: self.ask_passwords([x for x in (t.whole if isinstance(t, Group) else [t]) if x.alarm])) if t.alarm else self.unzip_password)       # 等滑鼠事件結束再開視窗
 
     def begin_find(self):
         self.find.show(); self.find.setFocus(); self.find.selectAll()
@@ -4362,7 +4470,8 @@ class MainWindow(QMainWindow):
         self.s_room.setText(tr("{0} 放不下整份清單：約需 {1}，可用 {2}，大約能完成前 {3} 個檔案　<a href=\"#\" style=\"color:{4}\">知道了</a>",
                                self.room[0].rstrip("\\/") or "/", human(self.room[1], True), human(self.room[2], True), self.room[3], color("blue")) if show else "")
         self.engine.early_passwords()
-        bad = [t for t in self.engine.tasks if t.pw_bad in ("wrong", "none") and t.state in (RUN, WAIT, PAUSE, DONE) and t.x in ("", "parts")]
+        self.show_passwords()
+        bad = [t for t in self.engine.tasks if t.alarm]
         self.s_pw.setText((tr("「{0}」", html.escape(bad[0].name)) if len(bad) == 1 else tr("{0} 個壓縮檔", len(bad))) + tr("的解壓縮密碼不對或沒有填　<a href=\"#\" style=\"color:{0}\">輸入密碼</a>", color("blue")) if bad else "")
         until = self.engine.quota_until
         if until != self.saved_quota and not self.engine.hold_busy:
@@ -5869,16 +5978,51 @@ class MainWindow(QMainWindow):
         self.room_seen = True
         self.s_room.setText("")
 
+    def ask_passwords(self, tasks, sound=False):
+        """打開提醒視窗；已經開著就加進去。sound：程式自己發現的，視窗剛跳出來時響一次。"""
+        d = self.pw_box = self.pw_box or PasswordDialog(self)
+        shown = d.isVisible()
+        d.add(tasks)
+        if d.rows and not shown:
+            if sound:
+                self.noise.add("fail"); self.hear()
+            else:
+                d.setAttribute(Qt.WA_ShowWithoutActivating, False)
+            d.adjustSize(); d.show(); d.raise_()
+            d.setAttribute(Qt.WA_ShowWithoutActivating, True)
+            if not sound:
+                d.activateWindow(); next(iter(d.rows.values()))[2].setFocus()
+
+    def show_passwords(self):
+        """每秒執行：全螢幕看影片，或有別的詢問視窗時先不跳，結束後才跳。"""
+        if self.pw_wait and not blocker() and not system.full_screen():
+            tasks, self.pw_wait = [t for t in self.pw_wait if t.alarm and not t.pw_told and t in self.engine.tasks], []
+            if tasks:
+                self.ask_passwords(tasks, True)
+        if self.pw_box and self.pw_box.isVisible():
+            self.pw_box.tidy()
+
+    def new_password(self, t, text):
+        """已經確認正確的密碼：整套分割檔都用它，等著的馬上解壓縮。"""
+        for o in self.engine.group_of(t):
+            self.vault.unzip[o.id] = text
+            o.pw_bad, o.pw_told = "ok", False
+        self.vault.save()
+        t.say(tr("已更新解壓縮密碼，檢查正確"))
+        if t.state == DONE and t.x == "fail":
+            self.engine.extract([t])
+        self.refresh(); self.engine.changed.emit()
+
     def on_bad_password(self, t):
+        if not t.pw_told:
+            self.pw_wait.append(t); QTimer.singleShot(0, self, self.show_passwords)
         self.notice(tr("解壓縮密碼不對") if t.pw_bad == "wrong" else tr("需要解壓縮密碼"), tr("「{0}」還在下載，現在就可以先換好密碼", t.name) if t.state != DONE else t.name)
 
     def fix_password(self):
         """先驗證時發現密碼不對的：選取它們並輸入。"""
-        bad = [t for t in self.engine.tasks if t.pw_bad in ("wrong", "none")]
+        bad = [t for t in self.engine.tasks if t.alarm]
         if bad:
-            same = [t for t in bad if t.link == bad[0].link]
-            self.select_tasks(same)
-            self.unzip_password(same)
+            self.ask_passwords(bad)
 
     def unzip_password(self, sel=None):
         sel = [t for t in sel or self.selected() if extractor.volume_of(t.name)]
@@ -5889,7 +6033,7 @@ class MainWindow(QMainWindow):
             for t in sel:
                 for o in self.engine.group_of(t):
                     self.vault.unzip[o.id] = text
-                    o.pw_bad = ""               # 重新驗證
+                    o.pw_bad, o.pw_told = "", False     # 重新驗證
             self.vault.save()
             self.engine.extract([t for t in sel if t.state == DONE])
 
@@ -6480,6 +6624,8 @@ class MainWindow(QMainWindow):
         self.settings.setValue("jobs", self.jobs.value())
         self.settings.setValue("closed", sorted(self.model.closed & {t.link for t in self.engine.tasks}))
         self.toast.stop(); self.toast.deleteLater()
+        if self.pw_box:
+            self.pw_box.hide()
         self.engine.shutdown()
         if self.adder:
             self.adder.remember()
