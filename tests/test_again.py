@@ -72,7 +72,7 @@ def test_file_in_use_keeps_the_download(real, monkeypatch):
     old = t.path; old.write_bytes(b"open")
 
     def busy(a, b):
-        if str(a) == str(old):
+        if str(a).endswith(str(old)):       # Windows 的長路徑前面會多一段
             raise PermissionError(13, "in use")
         rename(a, b)
     monkeypatch.setattr(E.os, "rename", busy); real.e.again([t]); real.wait(lambda: t.state == E.FAIL)
