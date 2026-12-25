@@ -1,3 +1,4 @@
+import gc
 import os
 import sys
 from pathlib import Path
@@ -23,3 +24,18 @@ def same_computer(monkeypatch, request):
     if "registry" not in request.node.name:
         monkeypatch.setattr(system, "allowed", lambda action: True)
     monkeypatch.setattr(system, "winget", lambda: "")
+
+
+@pytest.fixture(autouse=True)
+def close_windows():
+    """每項測試結束就關掉留下的視窗，並在這裡回收記憶體。
+    平常不自動回收：在背景工作途中回收前面測試的視窗，Windows 上偶爾會整個當掉。"""
+    gc.disable()
+    yield
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtWidgets import QApplication
+    if isinstance(QApplication.instance(), QApplication):
+        for w in QApplication.topLevelWidgets():
+            w.hide(); w.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    gc.collect()

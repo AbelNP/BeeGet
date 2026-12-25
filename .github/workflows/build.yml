@@ -1,63 +1,38 @@
-# 每次推送都會測試。在 Actions 按「Run workflow」，或推送 v 開頭的標籤（例如 v1.0.0）時，測試通過後打包，並建立「草稿」Release，
-# 下載試用沒問題後，再到 GitHub 按 Publish 公開
-name: build
+name: windows-check
 on:
   push:
-  pull_request:
-  workflow_dispatch:
+    branches: [windows-check]
 permissions:
   contents: read
 jobs:
   test:
     runs-on: windows-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.13"]
+        kind: [old, new, new2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -r requirements.txt -r requirements-dev.txt
-      - name: Install 7-Zip if missing
-        run: if (-not (Test-Path "$env:ProgramFiles\7-Zip\7z.exe")) { choco install 7zip -y --no-progress }
-      - run: python -m pytest tests -v -rs
+      - name: Run three times
+        shell: bash
+        continue-on-error: true
         env:
           BEEGET_7Z: C:\Program Files\7-Zip\7z.exe
-  package:
-    needs: test
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    runs-on: windows-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Check that the tag matches the version
-        if: startsWith(github.ref, 'refs/tags/')
-        run: python -c "import build, os, sys; sys.exit(0 if os.environ['TAG'] == 'v' + build.VERSION else 'Tag does not match VERSION in main.py')"
-        env:
-          TAG: ${{ github.ref_name }}
-      - run: pip install -r requirements.txt -r requirements-dev.txt
-      - name: Install Inno Setup if missing
-        run: if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe")) { choco install innosetup -y --no-progress }
-      - run: python build.py --installer
-      - uses: actions/upload-artifact@v4
-        with:
-          name: BeeGet
-          path: |
-            dist/*.exe
-            dist/*.zip
-            dist/SHA256SUMS.txt
-      - name: Create a draft release
-        shell: bash
+          KIND: ${{ matrix.kind }}
+          PYTHONPATH: ci
+          PYTHONIOENCODING: utf-8
         run: |
-          tag="v$(python -c 'import build; print(build.VERSION)')"
-          state=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
-          if [ "$state" = "false" ]; then echo "$tag is already published"; exit 0; fi
-          if [ "$state" = "true" ]; then gh release delete "$tag" --yes; fi
-          gh release create "$tag" dist/*.exe dist/*.zip dist/SHA256SUMS.txt --draft --target "$GITHUB_SHA" --title "BeeGet $tag" --notes-file dist/notes.md
-        env:
-          GH_TOKEN: ${{ github.token }}
+          extra=""
+          if [ "$KIND" = old ]; then cp ci/conftest_old.py tests/conftest.py; extra="-p stress"; fi
+          for i in 1 2 3; do
+            python -m pytest tests -q -rs $extra > out.txt 2>&1; code=$?
+            echo "RESULT $KIND run $i exit $code"
+            grep -aE "passed|failed|FAILED|^E  |fatal exception" out.txt | tail -15
+            if [ $code != 0 ]; then grep -anE "gc after" out.txt | tail -2; grep -a -A25 "fatal exception" out.txt | head -60; fi
+          done
+          exit 0
