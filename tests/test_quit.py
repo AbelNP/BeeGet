@@ -15,7 +15,7 @@ def test_sweep_removes_only_unfinished_folders(tmp_path):
         (tmp_path / name).mkdir()
         (tmp_path / name / "a.txt").write_text("x")
     os.chmod(tmp_path / ".解壓縮中-1234abcd" / "a.txt", stat.S_IREAD)      # 唯讀的也要能刪
-    (tmp_path / ".解壓縮中-00000000").write_text("這是檔案，不是資料夾")
+    (tmp_path / ".解壓縮中-00000000").write_text("file")
     (tmp_path / "照片" / ".解壓縮中-11111111").mkdir()                       # 只看第一層
     X.stages.add(".解壓縮中-99999999")                                      # 這次正在用的
     try:
