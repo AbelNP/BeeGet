@@ -185,9 +185,9 @@ def test_expiry_is_short_but_never_ambiguous(window):
     now = time.time()
     soon, far, gone = (task("a", expiry=now + d * 86400 + 60) for d in (9, 400, -400))
     for t in (soon, far, gone):                                 # 清單上只寫還剩幾天，提示才有日期
-        assert M.expiry_text(t, True).startswith(time.strftime("%Y-%m-%d", time.localtime(t.expiry)) + "（")
-    assert [M.expiry_text(t) for t in (soon, far, gone)] == [time.strftime("%m-%d（剩 9 天）", time.localtime(soon.expiry)), time.strftime("%Y-%m-%d", time.localtime(far.expiry)), time.strftime("%m-%d（已過期）", time.localtime(gone.expiry))]
-    up = task("u", uploaded=now); assert M.expiry_text(up) == time.strftime("%m-%d 上傳", time.localtime(now)) and "上傳" in M.expiry_text(up, True)
+        assert M.expiry_text(t, True).startswith(time.strftime("%Y-%m-%", time.localtime(t.expiry)) + "d" + "（")
+    assert [M.expiry_text(t) for t in (soon, far, gone)] == [time.strftime("%m-%d", time.localtime(soon.expiry)) + "（剩 9 天）", time.strftime("%Y-%m-%", time.localtime(far.expiry)) + "d", time.strftime("%m-%d", time.localtime(gone.expiry)) + "（已過期）"]
+    up = task("u", uploaded=now); assert M.expiry_text(up) == time.strftime("%m-%d", time.localtime(now)) + " 上傳" and "上傳" in M.expiry_text(up, True)
     assert [M.brief(x) for x in (None, 7, 224, 3723, 40000)] == ["", "0:07", "3:44", "1:02:03", "11:06:40"]
     window.engine.tasks = [far, task("b")]; m = window.model; m.grouped = False; m.refresh()
     tips = [m.data(m.index(r, 5), Qt.ToolTipRole) for r in (0, 1)]
