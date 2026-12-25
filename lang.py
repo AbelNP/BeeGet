@@ -25,6 +25,28 @@ EN = {
     # ---- 清單
     "檔案名稱": "File name", "大小": "Size", "進度": "Progress", "速度": "Speed", "速度，剩餘": "Speed, left", "{0}/s，{1}": "{0}/s, {1}", "到期日": "Expires", "狀態": "Status",
     "套用密碼": "Apply password", "要把剛複製的文字當成這 {0} 個連結的解壓縮密碼嗎？": "Use the text you just copied as the archive password for these {0} links?",
+    "正在檢查連結　{0} / {1}": "Checking links   {0} / {1}", "停止檢查，已經檢查過的結果會保留": "Stop checking. Results so far are kept",
+    "已取消，還有 {0} 個沒有檢查。\n": "Canceled. {0} links were not checked.\n",
+    "恢復預設值": "Restore defaults",
+    "所有選項、欄寬、視窗大小和工具列按鈕": "All options, column widths, window sizes and toolbar buttons",
+    "要把所有選項恢復成預設值嗎？": "Restore all options to their defaults?",
+    "包括儲存資料夾、欄寬、視窗大小和工具列按鈕。\n下載清單、下載紀錄和儲存的密碼不受影響。儲存資料夾會變成 {0}。": "This includes the download folder, column widths, window sizes and toolbar buttons.\nThe list, the history and saved passwords are not affected. The download folder becomes {0}.",
+    "已恢復預設值": "Defaults restored",
+    "清單裡有 {0} 個連結已失效，請寄件人重新提供": "{0} links in the list no longer work. Ask the sender for new ones",
+    "定期檢查定時和排隊很久的連結，失效時通知": "Check scheduled and long-waiting links now and then, and tell me if they stop working",
+    "{0} 放不下整份清單：約需 {1}，可用 {2}，大約能完成前 {3} 個檔案　<a href=\"#\" style=\"color:{4}\">知道了</a>": "{0} cannot hold the whole list: about {1} needed, {2} free, enough for the first {3} files   <a href=\"#\" style=\"color:{4}\">OK</a>",
+    "「{0}」": "\"{0}\"",
+    "{0} 個壓縮檔": "{0} archives",
+    "的解壓縮密碼不對或沒有填　<a href=\"#\" style=\"color:{0}\">輸入密碼</a>": ": archive password is wrong or missing   <a href=\"#\" style=\"color:{0}\">Enter password</a>",
+    "解開後的大小是估算的。空間不夠時會自動等待，清出空間後再繼續": "The extracted size is an estimate. Downloads wait when space runs out and continue once you free some",
+    "解壓縮密碼不對": "Wrong archive password",
+    "需要解壓縮密碼": "Archive password needed",
+    "「{0}」還在下載，現在就可以先換好密碼": "\"{0}\" is still downloading. You can fix the password now",
+    "可能重複的檔案": "Possible duplicates",
+    "有 {0} 個檔案（{1}）和已經有的檔名、大小都相同，但連結不同。要略過嗎？": "{0} files ({1}) have the same name and size as files you already have, but come from other links. Skip them?",
+    "先檢查了密碼：不對，請重新輸入": "Checked the password early: wrong. Enter it again",
+    "先檢查了壓縮檔：需要解壓縮密碼，請輸入": "Checked the archive early: a password is needed",
+    "流量額度用完，預計 {0} 自動再試": "Transfer quota used up. Trying again at {0}",
     "{0:%m-%d}（{1}）": "{0:%m-%d} ({1})", "最高 {0}/s": "Peak {0}/s", "沒有下載": "Idle", "目前的總速度。曲線和最高速度是最近一分鐘的": "Total speed now. The curve and the peak cover the last minute",
     "橘色表示現在有放慢下載": "Amber means downloads are slowed right now",
     "{0:%m-%d} 上傳": "Up {0:%m-%d}",
@@ -85,7 +107,6 @@ EN = {
     "會用 Windows 內建的 winget 從官方來源下載並安裝，並同意 7-Zip 的授權條款。\nWindows 可能會跳出權限確認，請按「是」。": "Windows Package Manager (winget) will download and install it from the official source, accepting the 7-Zip license.\nWindows may ask for permission. Click Yes.",
     "有 {0} 個已經在清單裡，沒有重複加入。": "{0} already in the list were left out. ",
     
-    
     "正在安裝 7-Zip…": "Installing 7-Zip…",
     "正在讀取連結　{0} / {1}": "Reading links  {0} / {1}", "已找到 {0} 個檔案": "{0} files found", "取消讀取": "Cancel",
     "{0} 個連結連線不順，正在重試": "{0} link(s) not responding, retrying",
@@ -96,7 +117,6 @@ EN = {
     "沒有安裝成功，可能是取消了權限確認，或公司電腦不允許安裝。\n可以按 7-Zip 的連結到官方網站下載。": "7-Zip was not installed. Permission may have been declined, or this computer may not allow it.\nYou can use the 7-Zip link to download it from the official site.",
     "滑鼠移到這裡會暫停倒數，擋住時可以拖開。": "Hover here to pause, or drag this aside.",
     "自動合併不同連結的分割檔": "Combined matching parts from different links",
-    
     "要現在安裝 7-Zip 嗎？": "Install 7-Zip now?",
     "開啟「完成後關機」時，不論這個設定都會自動合併，才不會停在詢問視窗": "When \"When done: shut down\" is on, this happens regardless, so nothing waits for an answer",
     # ---- 用途與下載紀錄
@@ -167,6 +187,7 @@ EN = {
     "包含解壓縮密碼（沒有加密，任何人都看得到）": "Include archive passwords (not encrypted, readable by anyone)",
     "# BeeGet 匯出的連結，{0:%Y-%m-%d}。# 開頭的是說明，匯入時會略過": "# Links exported from BeeGet, {0:%Y-%m-%d}. Lines starting with # are notes and are skipped on import",
     "解壓縮密碼：{0}": "Archive password: {0}",
+    "已替清單裡的 {0} 個連結補上解壓縮密碼": "Added archive passwords for {0} links already in the list",
     "BeeGet 連結": "BeeGet links",
     "儲存": "Save",
     "平均速度": "Average speed",
@@ -179,6 +200,7 @@ EN = {
     "下載量": "Downloaded", "速度": "Speed", "7 天": "7 days", "30 天": "30 days", "12 個月": "12 months", "最近 12 個月": "Last 12 months",
     "最近 {0} 天": "Last {0} days", "，共 {0}": ", {0} in total", "今天、本月和全部的下載量，以及每天、每月的長條圖": "Totals for today, this month and all time, with daily and monthly charts",
     "，{0} 個檔案在資源回收筒": ". {0} files are in the Recycle Bin", "正在解壓縮": "being extracted",
+    "一般下載的額度用完，已改用網頁的下載方式": "The regular download quota is used up. Switched to the website's download method",
     "下載伺服器中斷了連線": "The download server closed the connection", "下載伺服器中斷連線，已改用網頁的下載方式": "The download server closed the connection. Switched to the website's download method",
     "新增下載": "Add downloads", "移除選取": "Remove selected",
     "連結": "Link", "下載密碼": "Download password", "解壓縮密碼": "Archive password", "儲存到：": "Save to:",
@@ -204,7 +226,6 @@ EN = {
     "失敗重試：": "Retry:", "儲存資料夾：": "Save folder:", "每次詢問": "Ask every time", "自動略過": "Skip them", "重新下載，保留兩份": "Download again and keep both",
     "下載過的檔案：": "Already downloaded:", "連結裡有多個檔案時，先讓我勾選": "Let me choose when a link has several files",
     "只在每天這個時段下載": "Only download between", "下載時段：": "Daily hours:", "到": "and", "連結與密碼": "Links and passwords",
-    
     "按確定後清除": "Will be cleared when you click OK",
     "解壓縮": "Extraction", "下載完成後自動解壓縮": "Extract archives after downloading", "解壓縮程式：": "Program:", "自動尋找": "Find",
     "所有壓縮檔": "All archives", "只有填了密碼的": "Only those with a password filled in", 
@@ -235,7 +256,6 @@ EN = {
     "找不到可用的程式，請安裝 <a href=\"{0}\">7-Zip</a> 或 WinRAR 後按「自動尋找」":
         "No program found. Install <a href=\"{0}\">7-Zip</a> or WinRAR, then click “Find”",
     "WinRAR {0} 有已被利用的安全漏洞，請更新到 7.13 以上，或改用 7-Zip": "WinRAR {0} has a security hole that is being exploited. Update to 7.13 or later, or use 7-Zip",
-    
     "選擇資料夾": "Choose a folder",
     "選擇 7z.exe 或 WinRAR.exe": "Choose 7z.exe or WinRAR.exe", "程式 (*.exe)": "Programs (*.exe)", "語言（Language）": "Language (語言)",
     "重新開啟程式後，會改用新的語言。\nRestart BeeGet to apply the new language.": "Restart BeeGet to apply the new language.\n重新開啟程式後，會改用新的語言。",
@@ -252,13 +272,14 @@ EN = {
     "檢查新版本": "Check for updates", "回報問題": "Report a problem", "關於": "About", "工具列": "Toolbar", "同時下載 ": "At once ",
     "還沒有下載任務": "No downloads yet", "複製 transfer.it 連結後按 Ctrl+V，或把連結拖進來": "Copy a transfer.it link and press Ctrl+V, or drag it here",
     "時間": "Time", "訊息": "Messages", "訊息：{0}": "Messages: {0}", "複製選取的訊息": "Copy selected messages", "複製全部訊息": "Copy all messages",
-    "換到其他網路後，可以按「立即重試」": "If you switch to another network, click “Try now”",
+    "不想等的話，按「立即重試」會馬上開始到設定的數量": "Don’t want to wait? “Try now” starts as many files as you have set",
     "速度上限": "Speed limit", "所有下載加起來的速度上限，0 表示不限制": "Limit for all downloads together. 0 means unlimited",
     "完成 {0} / {1}": "{0} of {1} done", "{0}/s　": "{0}/s   ", "剩餘 {0}": "{0} left", "，約 {0}": ", about {0}", "{0}% － {1}": "{0}% - {1}",
     "磁碟可用 {0}": "{0} free", "定時 {0} 個，最近 {1} 開始": "{0} scheduled, next {1}", "下載時段 {0}–{1}": "Hours {0}–{1}", "，現在等待中": " (waiting)",
     "空間不足，還差 {0}": "{0} more space needed",
-    "流量額度用完，預計 {0} 自動繼續　<a href=\"#\" style=\"color:{1}\">立即重試</a>":
-        "Transfer quota used up. Resumes about {0}   <a href=\"#\" style=\"color:{1}\">Try now</a>",
+    "　<a href=\"#\" style=\"color:{0}\">立即重試</a>": "   <a href=\"#\" style=\"color:{0}\">Try now</a>",
+    "網站暫時不讓更多檔案同時下載，預計 {0} 自動再試": "The site is not allowing more files at once. Trying again at {0}",
+    "流量額度用完，網站說 {0} 恢復，會提早在 {1} 先試": "Transfer quota used up. The site says until {0}; trying early at {1}",
     "合併分割檔": "Combine parts", "這些分割檔來自不同連結，是同一套嗎？\n確定的話會合併解壓縮。\n\n":
         "These parts came from different links. Are they one set?\nIf so, they will be extracted together.\n\n",
     
@@ -266,6 +287,8 @@ EN = {
     "還有下載或解壓縮在進行": "downloads or extractions are still running", "還有暫停或定時的任務": "some files are paused or scheduled",
     "有壓縮檔還沒解開": "some archives have not been extracted", "有檔案下載或解壓縮失敗": "some files failed to download or extract",
     "還有檔案正在下載，確定要結束嗎？\n下次開啟後按「開始」，會從中斷處繼續。": "Files are still downloading. Exit anyway?\nNext time, click “Start” to continue where they stopped.",
+    "還有檔案正在下載和解壓縮，確定要結束嗎？\n下載：下次開啟後按「開始」，會從中斷處繼續。\n解壓縮：壓縮檔會保留，下次開啟後會從頭解壓縮。":
+        "Files are still downloading and an archive is being extracted. Exit anyway?\nDownloads: next time, click “Start” to continue where they stopped.\nExtraction: the archive is kept and will be extracted from the beginning next time.",
     "正在解壓縮，確定要結束嗎？\n壓縮檔會保留，下次開啟後會重新解壓縮。": "An archive is being extracted. Exit anyway?\nThe archive is kept and will be extracted again next time.",
     "還有等待或定時的任務，程式結束後不會執行，確定要結束嗎？\n定時的時間會保留；下次開啟時如果已經過了，會立即開始。":
         "Waiting or scheduled files will not run while BeeGet is closed. Exit anyway?\nSchedules are kept. Any that have passed start when you reopen it.",
@@ -287,7 +310,7 @@ EN = {
         "\n\nThe extracted size is an estimate. If space runs out, the archive is kept and extraction continues once you free some up.",
     "\n在「選項」設定解壓縮成功後直接刪除壓縮檔，可以減少需要的空間。": "\nTo need less space, set Options to delete archives after extraction.", "選擇其他資料夾": "Choose another folder",
     # ---- 連結檢查與診斷
-    "正在檢查 {0} 個連結…": "Checking {0} links…", "有效 {0} 個": "{0} working", "，已失效 {0} 個": ", {0} unavailable", "，無法確認 {0} 個": ", {0} could not be checked",
+    "有效 {0} 個": "{0} working", "，已失效 {0} 個": ", {0} unavailable", "，無法確認 {0} 個": ", {0} could not be checked",
     "已失效的任務已標示為失敗，請寄件人重新提供連結。\n": "Unavailable files are marked as failed. Ask the sender for a new link.\n",
     "無法確認的可能是網路或網站暫時有問題，請稍後再試。": "The network or the site may have a temporary problem. Try again later.",
     "{0} {1} 診斷資訊（不含連結、檔名、路徑與密碼）": "{0} {1} diagnostics (no links, file names, paths or passwords)", "打包版本：{0}": "Packaged build: {0}",
@@ -324,7 +347,6 @@ EN = {
     "下載和解壓縮都成功才會移除，檔案不會刪除。之後可以從「下載紀錄」找到": "Only after a successful download and extraction. Your files are not deleted, and you can find them in Download history",
     "每個連結的資料夾：": "Folder for each link:", "標題加上連結代碼": "Title and link code", "只用標題": "Title only",
     "不建立，直接存到儲存資料夾": "None, save directly to the save folder", "例如：{0}": "Example: {0}", "會議資料": "Meeting",
-    
     "限速時段，上限 {0} MB/s": "Slower hours, limit {0} MB/s",
     "開機時自動啟動": "Start BeeGet when I sign in to Windows", 
     "無法變更開機自動啟動的設定，可能受到公司電腦的限制。": "The startup setting could not be changed. Your organization may restrict it.",
@@ -352,7 +374,6 @@ EN = {
     "✓ 已偵測到連結。壓縮檔有密碼的話，現在去複製，會自動填入": "✓ Link found. If the archive has a password, copy it now and it will be filled in",
     "✓ 已把剛複製的文字填入解壓縮密碼。可按「顯示密碼」確認，不是密碼就清除":
         "✓ Filled in the text you copied as the archive password. Click “Show passwords” to check it, and clear it if it is wrong",
-    
     
     
     "需要下載密碼": "Needs password", "下載密碼錯誤": "Wrong password", "下載密碼…": "Download password…", "{0}\n請輸入下載密碼：": "{0}\nDownload password:",
@@ -383,9 +404,7 @@ EN = {
     "開始使用": "Get started",
     # ---- 提醒、復原、斷網
     "檔案快到期時提醒（要有填到期日）": "Remind me before files expire (needs an expiry date)",
-    "定期檢查定時任務的連結，失效時通知": "Check links of scheduled files regularly and tell me if they stop working",
     "檔案快到期了": "Expiring soon", "「{0}」{1} 到期，還沒下載完": "“{0}” expires {1} and is not downloaded yet", "，另外還有 {0} 個": ", and {0} more",
-    "排定的下載有 {0} 個連結已失效，請寄件人重新提供": "{0} links for scheduled downloads no longer work. Ask the sender for new ones",
     "復原移除": "Undo remove", "把剛才移除的任務放回清單": "Put the files you just removed back in the list",
     "已移除 {0} 個任務": "Removed {0} files", "復原": "Undo", "已復原 {0} 個任務": "Restored {0} files", "已復原": "Restored to the list",
     "等待網路": "Waiting for network", "網路已恢復": "Connection is back",
@@ -418,7 +437,7 @@ EN = {
     "已加入，等待開始": "Added, waiting to be started", "已暫停，下次會從中斷處繼續": "Paused. Continues from here next time",
     "已到下載時段的結束時間，下個時段自動繼續": "Daily hours ended. Continues automatically next time",
     "磁碟空間不足，還差 {0:.2f} GB，清出空間後自動開始": "Not enough disk space, {0:.2f} GB more needed. Starts once you free some up",
-    "流量額度用完，預計 {0} 自動繼續": "Transfer quota used up. Resumes about {0}", "開始解壓縮": "Extracting", "（{0} 個分割檔）": " ({0} parts)",
+    "開始解壓縮": "Extracting", "（{0} 個分割檔）": " ({0} parts)",
     "解壓縮失敗：{0}": "Extraction failed: {0}", "這個分割檔不屬於同一套，沒有用到，已保留": "This part belongs to another set. It was not used and has been kept",
     "解壓縮完成：{0}": "Extracted to {0}", "無法確認用到哪些分割檔，已保留壓縮檔": "Could not tell which parts were used, so the archives were kept",
     "已刪除壓縮檔": "Archive deleted", "無法移到資源回收筒": "Could not move to the Recycle Bin", "壓縮檔已移到資源回收筒": "Archive moved to the Recycle Bin",
@@ -499,9 +518,7 @@ EN = {
     "{0} 個字": "{0} chars",
     " 個字": " characters",
     "✓ 已把剛複製的文字填入 {0} 個連結的解壓縮密碼。不是同一個密碼時，取消勾選就能分開填": "✓ The copied text is now the archive password for {0} links. If they differ, clear the box to fill them in separately",
-    
     "密碼最多幾個字": "Longest password",
-    
     "離開電腦的時間": "Time until you count as away",
     "{0} 分鐘": "{0} min",
     "多久沒動鍵盤和滑鼠，算是離開。不會記錄您做了什麼": "How long without keyboard or mouse use counts as away. What you do is never recorded",
@@ -509,15 +526,12 @@ EN = {
     "沒有人使用電腦，已恢復正常": "Nobody is using the PC. Back to normal",
     "{0} 後恢復全速": "Full speed in {0}",
     "{0} 後繼續解壓縮": "Extraction continues in {0}",
-    
     "偵測到連結": "Link detected",
     "一個檔案完成": "One file finished",
     "全部完成": "Everything finished",
     "下載或解壓縮失敗": "Download or extraction failed",
     "試聽": "Play",
-    
     "{0}的音效": "Sound: {0}",
-    
     "音量": "Volume",
     "全螢幕（看影片、玩遊戲）時不播放": "No sounds in full screen (videos, games)",
     "不播放": "None",

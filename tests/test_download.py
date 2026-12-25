@@ -200,6 +200,67 @@ def test_server_drops_the_connection(tmp_path, monkeypatch, server, works):
     e.shutdown(); srv.shutdown()
 
 
+@pytest.mark.parametrize("works", [1, 2, None], ids=["改用第二種", "改用第三種", "全部額度用完"])
+def test_quota_uses_the_web_page_method(tmp_path, monkeypatch, server, works):
+    """一般下載的額度用完：改用瀏覽器的下載方式，續傳也要正確；每一種都用完才等待。"""
+    app = M.make_app()
+    monkeypatch.setattr(E.Engine, "_pause", lambda self, stop, sec: stop.wait(0.02))
+    seen = []
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            route = 1 if self.path.startswith("/plain") else 2 if self.path.startswith("/cs/g?") else 0
+            seen.append((route, self.path, self.headers.get("Range")))
+            if route != works:
+                self.send_response(403 if route == 1 and works == 2 else 509)
+                self.send_header("X-MEGA-Time-Left", "1500"); self.send_header("Content-Length", "0"); self.end_headers()
+                return
+            rng = self.headers.get("Range")
+            start = int(re.search(r"\d+", rng)[0]) if rng else 0
+            self.send_response(206 if rng else 200)
+            self.send_header("Content-Length", str(len(DATA) - start))
+            if rng:
+                self.send_header("Content-Range", f"bytes {start}-{len(DATA) - 1}/{len(DATA)}")
+            self.end_headers()
+            cut = sum(x[0] == works for x in seen) == 1     # 第一次中途斷線，要能續傳
+            self.close_connection = True
+            self.wfile.write(DATA[start:ONE_MB + 5] if cut else DATA[start:])
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}/"
+    api = MegaAPI(server[0])
+    real = api.req
+
+    def req(p, **k):
+        r = real(p, **k)
+        return {**r, "g": base + ("plain" if p.get("pt") else "dl")} if p["a"] == "g" else r
+    monkeypatch.setattr(api, "req", req)
+    source = E.Client.source
+    monkeypatch.setattr(E.Client, "source", lambda self, *a: (source(self, *a)[0].replace(server[0], base), source(self, *a)[1]))
+    e, got = E.Engine(api=api), []
+    e.max_retry = 2
+    e.analyzed.connect(lambda tasks, errors: got.append(tasks))
+    e.analyze([(LINK, "")], None, str(tmp_path))
+    end = time.time() + 20
+    while time.time() < end and not (got and (got[0][0].state in (E.DONE, E.FAIL) or e.quota_until)):
+        app.processEvents(); time.sleep(0.01)
+        if got and not e.tasks:
+            e.tasks = got[0]; e.admit(e.tasks, True)
+    t = got[0][0]
+    if works is None:
+        assert t.state == E.WAIT and [x[0] for x in seen] == [0, 1, 2] and abs(e.quota_site - time.time() - 1530) < 5, t.log
+    else:
+        assert t.state == E.DONE and t.path.read_bytes() == DATA and not e.quota_until and "已改用網頁" in str(t.log), t.log
+        good = [x for x in seen if x[0] == works]
+        assert len(good) == 2 and good[1][2].startswith("bytes=") and t.route == works
+        assert works == 1 or "x=AAAAAAAAAAAA&n=FILE0000&fn=%E6%AA%94" in good[0][1]
+    e.shutdown(); srv.shutdown()
+
+
 @pytest.mark.parametrize("already", [False, True], ids=["新下載", "已有同名空檔"])
 def test_empty_file_with_wrong_checksum(tmp_path, already):
     """有些舊的上傳工具會給空檔案錯誤的驗證碼。沒有內容可以損壞，不能當成失敗；有內容的檔案仍要驗證。"""

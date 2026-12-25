@@ -13,15 +13,17 @@ A Windows download manager for [transfer.it](https://transfer.it). Copy a link t
 - **Download queue**: 1 to 20 files at a time; the next one starts when one finishes. Drag files to change the order, or click a column heading to sort
 - **Grouped by link**: files from the same link are shown together with their combined progress; collapse or expand them all in one click
 - **Clipboard detection**: copying a transfer.it link opens the add window, and the next text you copy is filled in as the archive password. Nothing downloads until you confirm
+- **Early password check**: RAR5 archives are checked as soon as they start downloading, so you know right away if the password is wrong
+- **Duplicate check**: asks before adding a file that has the same name and size as one you already have
 - **One password for many links**: copy several links at once, then copy or type the password a single time
 - **Download again**: right-click a damaged or deleted file to fetch it again; the old file is replaced only after the new one is verified
 - **Resume and verify**: downloads wait when the network drops and continue when it is back, even after a restart, and every file is checked for integrity
 - **Expiry order**: files that expire first download first; those due within 3 days are shown in red, with a reminder
 - **Automatic extraction**: uses 7-Zip or WinRAR (and switches to 7-Zip when the chosen program cannot open a file), handles passwords and split archives, and can delete the archive afterwards. You can limit CPU use and rest the drive between archives
-- **Disk space checks**: estimates the space needed, including extraction, before downloading, and always keeps an amount you choose free. Waits when space runs low and continues once you free some up
+- **Disk space checks**: estimates the space needed, including extraction, before downloading, tells you whether the whole list will fit, and always keeps an amount you choose free. Waits when space runs low and continues once you free some up
 - **Scheduling**: start at a set time, download only within daily hours, slow down during the day, start with Windows, and shut down, sleep or hibernate when everything is done
-- **Link check**: find expired or deleted links before a scheduled download runs. Scheduled files are checked regularly on their own
-- **Transfer quota**: when it runs out, every download waits together, shows when it should resume, and continues automatically
+- **Link check**: find expired or deleted links before a scheduled download runs. Scheduled files and older links are checked regularly on their own
+- **Transfer quota**: when it runs out, BeeGet switches to the website's own download method. If that is refused too, it waits and keeps trying
 - **Dark mode, English and Traditional Chinese**: follows Windows by default
 - **Helpful warnings**: shows when downloads should finish, and warns you before using mobile data or saving large files to a FAT32 disk
 - **Pause for 1 hour**: pause or slow down from the notification area; downloads return to normal by themselves

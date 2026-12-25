@@ -63,7 +63,7 @@ def finished(w, tmp_path, names):
         t.folder, t.state = str(tmp_path), E.DONE
         t.path.parent.mkdir(parents=True, exist_ok=True); t.path.write_text("x")
     w.engine.changed.emit()
-    w.tree.setCurrentItem(w.tree.topLevelItem(4))
+    w.tree.setCurrentItem(w.tree.topLevelItem(5))
     return w.engine.tasks
 
 
@@ -248,3 +248,39 @@ def test_chart_spans(window):
     assert again.tabs.currentIndex() == 1 and again.chart.span == 12
     again.spans[7].click()
     assert again.chart.marks[6] == "今天" and len(again.chart.marks) == 7
+
+
+ODD = ["abc123", "two words", "a b c d e", "a  b", "p@ss!#$%^&*()", "#abc", "a|b", "a | b", "pw：1", "中文密碼", "abc，def", "abc。", "（abc）", "http://x.y/z", "password",
+       "下載密碼123", "到期 2026", '"q"', "a\tb", "a（b", "pw 123 456 789", "解壓縮密碼：1", "=1+1", "x" * 200]
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_exported_passwords_come_back_unchanged(window, tmp_path, monkeypatch, language):
+    links = ["https://transfer.it/t/" + f"{i:02d}" * 6 for i in range(len(ODD))]
+    window.engine.tasks = [E.Task(x, x[-12:], "f", [0] * 8, 1, "x", ["t", "f"]) for x in links]
+    window.vault.archive = dict(zip(links, ODD)); f = tmp_path / "out.txt"
+    monkeypatch.setattr(M.QFileDialog, "getSaveFileName", lambda *a: (str(f), "")); monkeypatch.setattr(M.QFileDialog, "getOpenFileName", lambda *a: (str(f), ""))
+    monkeypatch.setattr(M, "reveal", lambda p: True); lang.use(language)
+    try:
+        seen = []
+        def run(box):
+            seen.append(box.checkBox().isChecked()); box.clickedButton = lambda: next(b for b in box.buttons() if b.text() == lang.tr("匯出…"))
+        monkeypatch.setattr(M.QMessageBox, "exec", run); window.export_links(); assert seen == [True]          # 預設包含密碼
+        assert M.read_links(M.read_text(f)) == list(zip(links, ODD))
+        window.engine.tasks, window.vault.archive = [], {}; window.import_links()
+        assert window.adder.pairs() == list(zip(links, ODD)); window.adder.reject()
+    finally:
+        lang.use("zh")
+
+
+def test_import_fills_missing_passwords(window, tmp_path, monkeypatch):
+    fill(window, "a1 b1 c1"); a, b, c = window.engine.tasks; window.vault.archive = {b.link: "mine"}; f = tmp_path / "in.txt"
+    f.write_text(f"# BeeGet\n{a.link}\n解壓縮密碼：new，1\n{b.link}\n解壓縮密碼：other\n{c.link}\n", encoding="utf-8")
+    monkeypatch.setattr(M.QFileDialog, "getOpenFileName", lambda *x: (str(f), "")); window.import_links()
+    assert window.vault.archive == {a.link: "new，1", b.link: "mine"} and window.adder.pairs() == []       # 已經有密碼的不改
+    window.adder.reject()
+
+
+def test_older_exports_still_import():
+    a, b = ("https://transfer.it/t/" + x * 12 for x in "ab")
+    assert M.read_links(f"# BeeGet 匯出的連結，2026-12-24。\n\n# t\n{a} | two words\n\n#\n{b}\n解壓縮密碼：x\n") == [(a, "two words"), (b, "x")]

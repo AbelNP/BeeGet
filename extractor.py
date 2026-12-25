@@ -5,6 +5,7 @@
 因此密碼錯誤、檔案損壞或中途取消，都不會留下半套檔案，也不會動到原本的壓縮檔。
 """
 import ctypes
+import hashlib
 import os
 import queue
 import re
@@ -145,6 +146,64 @@ def find_tools():
 
 def find_tool():
     return next(iter(find_tools()), "")
+
+
+def rar_lock(data):
+    """RAR5 檔案開頭的加密資料 (次方, 鹽, 驗證碼)。空的 () 是沒有加密；看不出來（舊格式、資料不足、不是 rar）就是 None。
+    有了它，下載一開始就能判斷密碼對不對，不用等全部的分割檔。"""
+    if not data.startswith(b"Rar!\x1a\x07\x01\x00"):
+        return None
+
+    def number(at, end):
+        n = shift = 0
+        while at < end and shift < 63:
+            b = data[at]; at += 1
+            n |= (b & 127) << shift; shift += 7
+            if not b & 128:
+                return n, at
+        raise ValueError
+
+    def lock(at, end, iv):
+        _, at = number(at, end)
+        flags, at = number(at, end)
+        power, salt, check = data[at], data[at + 1:at + 17], data[at + 17 + iv:at + 29 + iv]
+        good = flags & 1 and power <= 20 and at + 29 + iv <= end and hashlib.sha256(check[:8]).digest()[:4] == check[8:]
+        return (power, salt, check[:8]) if good else None
+    try:
+        at = 8
+        for _ in range(50):
+            size, p = number(at + 4, len(data))
+            end = p + size
+            if end > len(data):
+                return None
+            kind, p = number(p, end)
+            flags, p = number(p, end)
+            extra, p = number(p, end) if flags & 1 else (0, p)
+            body, p = number(p, end) if flags & 2 else (0, p)
+            if kind == 4:                       # 連檔名都加密
+                return lock(p, end, 0)
+            if kind == 2:                       # 第一個檔案
+                e = end - extra
+                while e < end:
+                    n, p = number(e, end)
+                    what, q = number(p, end)
+                    if what == 1:
+                        return lock(q, end, 16)
+                    e = p + n
+                return ()
+            at = end + body
+    except (ValueError, IndexError):
+        pass
+    return None
+
+
+def rar_opens(lock, password):
+    """密碼能不能打開 rar_lock 讀到的壓縮檔。"""
+    power, salt, check = lock
+    out = [0] * 8
+    for i, b in enumerate(hashlib.pbkdf2_hmac("sha256", password.encode("utf-8", "replace"), salt, (1 << power) + 32)):
+        out[i % 8] ^= b
+    return bytes(out) == check
 
 
 def is_rar(name):
@@ -352,6 +411,37 @@ def _safe(name):
         if part not in ("", ".") and not bare or RESERVED.match(bare) or ":" in part:
             return False
     return True
+
+
+STAGE = re.compile(r"\.解壓縮中-[0-9a-f]{8}")
+stages = set()                                  # 這次開啟後建立的暫存資料夾，清理時不能碰
+
+
+def _force(func, path, _):
+    """唯讀的檔案刪不掉時，先取消唯讀再試一次。"""
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        pass
+
+
+def sweep(parents):
+    """清掉上次沒有正常結束而留下的「.解壓縮中-」資料夾；回傳清掉幾個。
+
+    裡面只有解到一半的檔案，壓縮檔還在。只看 parents 這幾個資料夾的第一層，名稱要完全符合，連結不處理。
+    """
+    n = 0
+    for parent in parents:
+        try:
+            with os.scandir(long_path(parent)) as items:
+                old = [x.path for x in items if STAGE.fullmatch(x.name) and x.name not in stages and not _is_link(x.path) and x.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue                            # 資料夾已不存在，或磁碟沒有接上
+        for path in old:
+            shutil.rmtree(path, onerror=_force)
+            n += not os.path.lexists(path)
+    return n
 
 
 def _is_link(p):
@@ -663,6 +753,7 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
     os.makedirs(long_path(dest_parent), exist_ok=True)
     tag = uuid.uuid4().hex[:8]
     stage, links = dest_parent / f".解壓縮中-{tag}", first.parent / f".分割檔-{tag}"
+    stages.add(stage.name)
     try:
         if len({Path(v).parent for v in volumes}) > 1:      # 分割檔在不同資料夾：用硬連結集中，不占空間
             os.mkdir(long_path(links))

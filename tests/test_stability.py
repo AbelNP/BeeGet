@@ -71,10 +71,10 @@ def test_quota_probe_needs_real_download(window, monkeypatch):
     a.exists, a.done = True, a.size                 # 已經存在的檔案不會真的下載
     e.probing = True
     e._fill()
-    assert e.probe[0] is b and a.state == c.state == E.WAIT
-    b.state, b.kept = E.DONE, True                  # 結果沒有用到流量，還不能算恢復
+    assert [t for t, _ in e.probe] == [a, b, c]     # 直接開到設定的數量，不是先開一個
+    a.state, a.kept = E.DONE, True                  # 結果沒有用到流量，還不能算恢復
     e._fill()
-    assert e.probing and e.probe[0] is c
+    assert e.probing
     c.done = 10
     e._fill()
     assert not e.probing
@@ -695,3 +695,62 @@ def test_no_power_action_when_save_fails(window, monkeypatch):
     monkeypatch.setattr(window, "notice", lambda *args: notices.append(args))
     window.countdown_off(0)
     assert not actions and notices and not window.quitting
+
+
+def test_quota_is_tried_soon(window, monkeypatch):
+    """不能一等就是半小時：先等一分鐘用一個檔案試，不行再越等越久。"""
+    e, now = window.engine, [1e9]
+    monkeypatch.setattr(E.time, "time", lambda: now[0])
+    fill(window, "a1 b1")
+    a, b = e.tasks
+    waits = []
+    for _ in range(6):
+        e._hold_for_quota(a, E.QUOTA_WAIT)
+        first = e.quota_until
+        e._hold_for_quota(b, E.QUOTA_WAIT)              # 同時遇到的只算一次
+        assert e.quota_until == first
+        waits.append(round(first - now[0]))
+        now[0] = first + 1
+    assert waits == [60, 120, 300, 600, 1800, 1800]
+    e.quota_tries = 0
+    e._hold_for_quota(a, 7200)                          # 網站說要等很久，也提早試
+    assert round(e.quota_until - now[0]) == 60 and "網站說" in e.quota_text()
+    now[0] += 61
+    b.state, b.sock, e.quota_tries = E.RUN, object(), 9     # 別的檔案還在下載，最多等兩分鐘
+    e._hold_for_quota(a, E.QUOTA_WAIT)
+    e.allowed = True
+    e._fill()
+    b.sock, text = None, e.quota_text()
+    assert round(e.quota_until - now[0]) == 120 and "同時下載" in text
+
+
+def test_retry_now_starts_all(window, monkeypatch):
+    """按「立即重試」要馬上開始到設定的數量，不是只開一個。"""
+    monkeypatch.setattr(E.threading.Thread, "start", lambda self: None)
+    e = window.engine
+    fill(window, "a1 b1 c1 d1")
+    e.free, e.jobs = lambda p: 10**12, 3
+    for t in e.tasks:
+        t.state = E.WAIT
+    e._hold_for_quota(e.tasks[0], E.QUOTA_WAIT)
+    e._fill()
+    assert not any(t.state == E.RUN for t in e.tasks)
+    e.retry_quota()
+    assert sum(t.state == E.RUN for t in e.tasks) == 3
+
+
+def test_start_button_ends_quota_wait(window, monkeypatch):
+    """等待額度時「開始」要能按，按了馬上再試。"""
+    monkeypatch.setattr(E.threading.Thread, "start", lambda self: None)
+    e = window.engine
+    fill(window, "a1 b1 c1 d1")
+    e.free, e.jobs = lambda p: 10**12, 3
+    for t in e.tasks:
+        t.state = E.WAIT
+    e._hold_for_quota(e.tasks[0], 1800)
+    e._fill()
+    window.view.clearSelection()
+    window.on_changed() if hasattr(window, "on_changed") else window.on_second()
+    assert window.a_start.isEnabled()
+    window.a_start.trigger()
+    assert sum(t.state == E.RUN for t in e.tasks) == 3 and not e.quota_until

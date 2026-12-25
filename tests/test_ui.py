@@ -5,7 +5,7 @@ import time
 
 import httpx
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QSettings, QSize
+from PySide6.QtCore import QCoreApplication, QEvent, QSettings, QSize, Qt
 
 import engine as E
 import main as M
@@ -69,7 +69,7 @@ def test_quota_holds_everyone(window):
         t.state = E.WAIT
     e._hold_for_quota(e.tasks[0], 600)
     e._fill()
-    assert {t.note for t in e.tasks} == {"等待額度"} and e.quota_until > time.time() + 600
+    assert {t.note for t in e.tasks} == {"等待額度"} and e.quota_until > time.time() + 50
 
 
 @pytest.mark.parametrize("tag, want", [("v1.10.0", "1.10.0"), ("v1.2.0", ""), ("v1.1.9", ""), ("nightly", "")])
@@ -313,7 +313,7 @@ def test_every_option_is_saved_and_reloaded(window):
     """每個選項改成非預設值，存檔後重開視窗都要還在。"""
     s = window.settings
     d = M.OptionsDialog(window, s, window.vault)
-    boxes = {k: v for k, v in vars(d).items() if isinstance(v, M.QCheckBox) and v.isEnabled() and k not in ("news", "startup")}
+    boxes = {k: v for k, v in vars(d).items() if isinstance(v, M.QCheckBox) and v.isEnabled() and k not in ("news", "startup", "watch")}
     combos = {k: v for k, v in vars(d).items() if isinstance(v, M.QComboBox) and k != "tool"}
     for w in boxes.values():
         w.setChecked(not w.isChecked())
@@ -513,7 +513,7 @@ def test_retry_button_in_the_list(window, monkeypatch):
     b.state, b.fail = E.FAIL, "連結已過期"
     c.state, c.x, c.x_note = E.DONE, "fail", "解壓密碼錯誤"
     assert [M.remedy(t) for t in (a, b, c)] == ["retry", "", "password"]
-    window.tree.setCurrentItem(window.tree.topLevelItem(5)); window.engine.changed.emit(); window.show(); window.resize(1160, 700)
+    window.tree.setCurrentItem(window.tree.topLevelItem(6)); window.engine.changed.emit(); window.show(); window.resize(1160, 700)
     M.QApplication.processEvents()
     started, asked = [], []
     monkeypatch.setattr(window.engine, "start", started.append)
@@ -523,7 +523,7 @@ def test_retry_button_in_the_list(window, monkeypatch):
     press(a, False); assert not started
     press(a, True); assert started == [[a]]
     press(b, True); assert len(started) == 1
-    window.tree.setCurrentItem(window.tree.topLevelItem(6)); press(c, True); M.QApplication.processEvents()
+    window.tree.setCurrentItem(window.tree.topLevelItem(7)); press(c, True); M.QApplication.processEvents()
     assert asked == [[c]]
 
 
@@ -611,7 +611,7 @@ def test_finished_only_in_completed(window):
         t.state, t.x = E.DONE, x
     window.engine.changed.emit()
     assert rows(window) == ["b1", "c1", "e1"]           # 正在解壓縮和解壓縮失敗的還沒結束
-    assert window.tree.topLevelItem(0).text(1) == "3 " and window.tree.topLevelItem(4).text(1) == "2 "
+    assert window.tree.topLevelItem(0).text(1) == "3 " and window.tree.topLevelItem(5).text(1) == "2 "
     show(window, E.DONE)
     assert rows(window) == ["a1", "d1"]
 
@@ -836,3 +836,85 @@ def test_links_fit_in_the_add_window(window):
     d.add_pairs([("https://transfer.it/t/WmMwWQMmWWQM", "")] + [("https://transfer.it/t/" + c * 12, "") for c in "bcdefgh"]); M.QApplication.processEvents()
     link = d.table.fontMetrics().horizontalAdvance("https://transfer.it/t/WmMwWQMmWWQM")
     assert link + 16 <= d.table.columnWidth(0) <= link * 1.4 and d.hint.isVisible() and d.eye.text()
+
+
+def test_options_that_cannot_be_used_look_unchecked(window, monkeypatch):
+    monkeypatch.setattr(M.system, "startup_command", lambda: ""); s = window.settings; s.setValue("auto", True)
+    d = M.OptionsDialog(window, s, window.vault)
+    assert not d.startup.isChecked() and not d.start_hidden.isEnabled() and not d.start_hidden.isChecked()
+    d.startup.setChecked(True); assert d.start_hidden.isEnabled() and d.start_hidden.isChecked()        # 開啟後恢復原本的選擇（預設有勾）
+    d.start_hidden.setChecked(False); d.startup.setChecked(False); d.startup.setChecked(True); assert not d.start_hidden.isChecked()
+    d.start_hidden.setChecked(True); d.startup.setChecked(False)
+    assert d.auto.isChecked() and d.next_pw.isChecked(); d.watch.setChecked(False)
+    for x in (d.auto, d.next_pw):
+        assert not x.isChecked() and not x.isEnabled() and d.wanted(x)
+    monkeypatch.setattr(M.system, "set_startup", lambda on: True); d.save()
+    assert not s.value("watch", True, bool) and s.value("start_hidden", False, bool) and s.value("auto", False, bool) and s.value("next_pw", False, bool)       # 選擇還記得
+    d = M.OptionsDialog(window, s, window.vault); assert not d.auto.isChecked(); d.watch.setChecked(True); assert d.auto.isChecked() and d.next_pw.isChecked()
+
+
+def press(button):
+    """像真的滑鼠一樣按：被別的視窗擋住時不會有反應。"""
+    t = button.window(); QTest.mouseClick(t.windowHandle(), Qt.LeftButton, Qt.NoModifier, button.mapTo(t, button.rect().center())); M.QApplication.processEvents()
+
+
+@pytest.mark.parametrize("name", ["options", "show_history"])
+@pytest.mark.parametrize("auto", [False, True])
+def test_add_window_works_beside_long_dialogs(window, name, auto):
+    window.settings.setValue("auto", auto); window.show(); seen = []; window.engine.analyze = lambda *a, **k: None
+
+    def go():
+        box = M.QApplication.activeModalWidget()
+        try:
+            window.on_copied(LINK_A); M.QApplication.processEvents()
+            if auto:
+                press(window.toast.b_edit)
+            d = window.adder; assert d.isVisible(); old = d.compact; press(d.b_mode); seen.append(d.compact != old)
+            press(window.b_log); seen.append(window.log.isHidden())                      # 主視窗仍然擋住
+        finally:
+            box.reject()
+    M.QTimer.singleShot(100, go); getattr(window, name)(); assert seen == [True, True] and window.adder.isVisible()
+
+
+def test_copies_wait_for_short_questions(window):
+    window.show(); seen = []
+
+    def go():
+        window.on_copied(LINK_A); window.on_copied("demo-1234"); window.add(""); M.QApplication.processEvents()
+        seen.append(window.adder is not None and window.adder.isVisible()); M.QApplication.activeModalWidget().reject()
+    M.QTimer.singleShot(100, go); M.QMessageBox.question(window, "x", "y")
+    assert seen == [False]
+    end = time.time() + 3
+    while not (window.adder and window.adder.isVisible()) and time.time() < end:
+        M.QApplication.processEvents(); time.sleep(.01)
+    assert window.adder.pairs() == [(LINK_A, "demo-1234")] and not window.copies
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_checking_links_shows_progress(window, monkeypatch, cancel):
+    fill(window, "a1 b1 c1 d1"); e = window.engine; window.show(); strip, seen, said = window.check_strip, [], []
+    for t in e.tasks:
+        t.state = E.PAUSE
+
+    def alive(xh, token):
+        if xh[0] == "b":
+            raise E.SiteError(-9)
+        if xh[0] == "c":
+            raise OSError("x")
+        return [t.handle for t in e.tasks]
+    monkeypatch.setattr(e.client, "alive", alive); monkeypatch.setattr(M.QMessageBox, "open", lambda b: said.append((b.text(), b.informativeText())))
+    e.check_progress.connect(lambda *a: (seen.append((strip.title.text(), strip.note.text(), strip.bar.value())), cancel and len(seen) == 2 and strip.stop.click()))
+    window.check_links(); assert strip.isVisible() and "0 / 4" in strip.title.text()
+    end = time.time() + 10
+    while e.checking and time.time() < end:
+        M.QApplication.processEvents(); time.sleep(.01)
+    assert strip.isHidden() and len(said) == 1 and seen[1] == ("正在檢查連結　2 / 4", "有效 1 個，已失效 1 個", 2)
+    assert len(seen) == (2 if cancel else 4) and ("還有 2 個沒有檢查" in said[0][1]) is cancel and "已失效 1 個" in said[0][0]
+
+
+def test_automatic_check_stays_quiet(window, monkeypatch):
+    fill(window, "a1"); e = window.engine; window.show(); t = e.tasks[0]; t.state, t.start_at = E.PAUSE, time.time() + 9999
+    monkeypatch.setattr(e.client, "alive", lambda *a: [t.handle]); window.next_check = 0; window.auto_check(); assert e.checking and window.check_strip.isHidden()
+    end = time.time() + 5
+    while e.checking and time.time() < end:
+        M.QApplication.processEvents(); time.sleep(.01)

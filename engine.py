@@ -36,8 +36,10 @@ WAIT, RUN, PAUSE, DONE, FAIL = "等待中", "下載中", "已暫停", "已完成
 GB = 1024**3
 RESERVE = GB                # 磁碟至少保留 1 GB，使用者可以在選項調高
 GROWTH = 1.5                # 還不知道解開後的大小時，用壓縮檔的 1.5 倍估算
+PW_HEAD = 65536             # 驗證密碼時讀取檔案開頭多少
 ASSUMED_DAYS = 90           # 到期日未知時，用上傳時間加這個天數推估順序
-QUOTA_WAIT = 1800           # 網站沒說要等多久時，先等 30 分鐘
+QUOTA_WAIT = 0              # 網站沒說要等多久
+QUOTA_STEPS = (60, 120, 300, 600, 1800)     # 隔這麼久再試；一直不行就越等越久
 QUOTA_PAD = 30
 UNDO_FOR = 30               # 移除後幾秒內可以復原；暫存檔等這段時間過了才刪
 DAY = 86400
@@ -318,6 +320,7 @@ class Task:
     x_tried: int = 0                 # 缺分割檔時，上次嘗試時有幾個
     swap: bool = False               # 重新下載：新檔案驗證後才換掉同一個位置的舊檔案
     old: str = ""                    # 換下來的舊檔案，等主執行緒移到資源回收筒
+    pw_bad: str = ""                 # 下載途中先驗證密碼的結果：wrong（不對）、none（需要密碼但沒有）、ok，空字串是還沒驗證或無法判斷
     x_want: str = ""                 # 重新下載時選的：yes（完成後解壓縮）、no（不要）；空字串照選項
     # 解壓縮狀態：空字串、parts（等分割檔）、wait、run、ok、skip、hold（等空間）、fail
     x: str = ""
@@ -405,6 +408,8 @@ class Task:
 
 class Engine(QObject):
     links_checked = Signal(dict)     # {連結: (結果, 說明)}，結果為 ok／gone／unknown
+    check_progress = Signal(int, int, int, int)     # 檢查連結的進度：(檢查完幾個, 共幾個, 已失效, 無法確認)
+    bad_password = Signal(object)    # 下載途中先驗證，發現密碼不對或沒有密碼的任務
     site_changed = Signal()          # 網站回應格式和預期不同
     analyzed = Signal(list, list)    # (任務清單, [(連結, 原因, 種類)]，種類為 password／gone／retry)
     arrived = Signal(str, list, str)  # 讀完一個連結：(連結, 任務清單, 失敗種類)，整批讀完後 analyzed 仍會給完整的結果
@@ -430,7 +435,8 @@ class Engine(QObject):
         self.keep_awake = False      # 有定時任務時由介面設定
         self.client = Client(api)
         self.sweep = 0.0                        # 什麼時候回收睡眠前的舊連線；0 表示沒有
-        self.checking = False
+        self.checking, self.check_stop = False, threading.Event()
+        self.pw_busy = False                    # 正在背景驗證密碼
         self.http = self._new_http()
         self.state_file = Path(state_file) if state_file else None
         self._saved = None
@@ -451,8 +457,9 @@ class Engine(QObject):
         self.load_problem = ""       # 讀取清單時的問題，由介面顯示
         self.next_backup = 0.0
         self.quota_until = 0.0       # 流量額度恢復的時間；0 表示沒有在等
-        self.probe = None            # 額度恢復後先用一個任務試：(任務, 開始時的進度)
-        self.probing = False
+        self.probe = []              # 額度等待後開始的任務：[(任務, 開始時的進度)]
+        self.probing, self.quota_tries = False, 0       # probing：已經再試，還不確定能不能下載
+        self.quota_site = 0.0        # 網站說的恢復時間；0 表示沒說
         self.naming = "title"        # 資料夾名稱：code（標題_代碼）、title（只用標題）、none（不建立）
         self.reserve = RESERVE       # 磁碟要保留多少不使用
         self.space_short = 0         # 因空間不足而等待時，還差多少
@@ -640,11 +647,14 @@ class Engine(QObject):
         if self.checking or not todo:
             return 0
         self.checking = True
+        stop = self.check_stop = threading.Event()
 
         def work():
             out = {}
             for i, (link, (xh, token)) in enumerate(todo.items()):
-                if i and self.closing.wait(0.3):        # 放慢一點，避免被網站限制；關閉程式時馬上停止
+                if i and stop.wait(0.3):                # 放慢一點，避免被網站限制
+                    break                               # 使用者取消：檢查過的照樣算數
+                if self.closing.is_set():
                     return
                 try:
                     out[link] = ("ok", self.client.alive(xh, token))
@@ -654,6 +664,13 @@ class Engine(QObject):
                     self._report(e)
                 except Exception as e:
                     out[link] = ("unknown", e)
+                try:
+                    kinds = [k for k, _ in out.values()]
+                    self.check_progress.emit(len(out), len(todo), kinds.count("gone"), kinds.count("unknown"))
+                except RuntimeError:
+                    return
+            if self.closing.is_set():
+                return
             try:
                 self._checked.emit(out)
             except RuntimeError:
@@ -786,7 +803,7 @@ class Engine(QObject):
         if self.closing.is_set():
             return
         self.timer.stop()
-        self.closing.set()
+        self.closing.set(); self.check_stop.set()
         self.cancel_analyze()
         self._save()
         if self.stats_dirty:
@@ -819,6 +836,8 @@ class Engine(QObject):
                     t.note = "等待網路"
             self.changed.emit()
             return
+        if self.quota_until > time.time() and not self.hold_busy and self.receiving():
+            self.quota_until = min(self.quota_until, time.time() + QUOTA_STEPS[1])     # 還有檔案在下載，不用等太久
         if self.quota_until > time.time():      # 額度是整條網路共用的，大家一起等
             for t in self.tasks:
                 if t.state == WAIT:
@@ -826,27 +845,17 @@ class Engine(QObject):
             self.changed.emit()
             return
         if self.quota_until:
-            self.quota_until, self.probing, self.probe = 0.0, True, None
+            self.quota_until, self.probing, self.probe = 0.0, True, []
         self.leaving = [t for t in self.leaving if t.busy]
         parts = {str(t.part).lower() for t in self.leaving}     # 舊執行緒還握著的暫存檔
         room = self.jobs - sum(t.state == RUN or t.busy for t in self.tasks) - len(self.leaving)
-        if self.probing and self.probe:
-            t, begin = self.probe
-            if t.state == DONE and not t.kept or t.state == RUN and t.done > begin:
-                self.probing, self.probe = False, None      # 有資料進來，額度真的恢復了
+        if self.probing:
+            # 檔案可能從頭下載，進度變少時從新的位置開始算
+            self.probe = [(t, min(begin, t.done) if t.state == RUN else begin) for t, begin in self.probe]
+            if any(t.state == DONE and not t.kept or t.state == RUN and t.done > begin for t, begin in self.probe):
+                self.probing, self.probe, self.quota_tries = False, [], 0       # 有資料進來，真的可以下載了
                 log.event("quota is back")
-            elif t.state == RUN and t in self.tasks:
-                room = 0
-            else:
-                self.probe = None                           # 這個任務停了，換一個試
-        order = self.tasks
-        if self.probing and room > 0:
-            order = [t for t in self.tasks if t.state == WAIT and not t.exists and t.size > t.done]
-            if order:
-                room = 1                                    # 要真的會下載資料的，才測得出額度有沒有恢復
-            else:
-                self.probing, order = False, self.tasks
-        for t in order:
+        for t in self.tasks:
             if room <= 0:
                 break
             if t.state == WAIT and not t.busy and str(t.part).lower() not in parts:     # 剛暫停的要等舊執行緒結束
@@ -861,7 +870,7 @@ class Engine(QObject):
                 t.mark = (time.monotonic(), t.done)
                 self.worked = True
                 if self.probing:
-                    self.probe = (t, t.done)
+                    self.probe.append((t, t.done))
                 t.thread = threading.Thread(target=self._work, args=(t, t.stop), daemon=True)
                 t.thread.start()
                 room -= 1
@@ -964,6 +973,18 @@ class Engine(QObject):
     def x_parent(self, t):
         return self.unzip["folder"] or str(t.path.parent)
 
+    def sweep_stages(self):
+        """開啟程式後，在背景清掉上次解壓縮到一半留下的暫存資料夾。"""
+        parents = {self.x_parent(t) for t in self.tasks if not t.lock} | {str(t.path.parent) for t in self.tasks if not t.lock}
+
+        def work():
+            try:
+                if n := extractor.sweep(parents):
+                    log.event(f"removed {n} unfinished extraction folder(s)")
+            except Exception as e:
+                log.error("sweep", e)
+        threading.Thread(target=work, daemon=True).start()
+
     def _short_for(self, t):
         """開始下載 t 之前還差多少空間；0 表示足夠。"""
         d = self.drive(t.folder)
@@ -992,9 +1013,62 @@ class Engine(QObject):
         return (self.unzip["on"] and extractor.volume_of(t.name) is not None
                 and (self.unzip["scope"] == "all" or bool(self.passwords_for(t)[0])))
 
+    def forget_checks(self):
+        """密碼可能換過了，重新驗證先前不對的。"""
+        for t in self.tasks:
+            if t.pw_bad in ("wrong", "none"):
+                t.pw_bad = ""
+
+    def early_passwords(self):
+        """RAR5 剛開始下載就先驗證密碼，不對可以馬上換，不用等全部下載完。一次驗證一個。"""
+        if self.pw_busy or not self.unzip["on"]:
+            return
+        for t in self.tasks:
+            if t.pw_bad or t.state not in (RUN, DONE) or t.state == DONE and t.x != "parts" or t.done < min(t.size, PW_HEAD) or not extractor.is_rar(t.name):
+                continue
+            v = extractor.volume_of(t.name)
+            if not v or (v[1] or 1) != 1 or not self.will_extract(t):
+                continue
+            own, common = self.passwords_for(t)
+            own = [p for o in self.group_of(t) for p in self.passwords_for(o)[0]] or own
+            tries, path = list(dict.fromkeys([*own, *common])), t.path if t.state == DONE else t.part
+
+            def work(path=path, tries=tries):
+                with open(long_path(path), "rb") as f:
+                    lock = extractor.rar_lock(f.read(PW_HEAD))
+                if not lock:
+                    return "ok"                     # 沒有加密，或看不出來：等解壓縮時再說
+                return "ok" if any(extractor.rar_opens(lock, p) for p in tries) else "wrong" if tries else "none"
+
+            def then(result, t=t, tries=tries):
+                self.pw_busy = False
+                t.pw_bad = result if isinstance(result, str) else "ok"
+                if t.pw_bad in ("wrong", "none"):
+                    t.say(tr("先檢查了密碼：不對，請重新輸入") if tries else tr("先檢查了壓縮檔：需要解壓縮密碼，請輸入"))
+                    self.bad_password.emit(t)
+            self.pw_busy = True
+            self.ask(work, then)
+            return
+
+    def room_for_all(self):
+        """整份清單放不放得下：(磁碟, 需要, 可用, 照順序放得下幾個檔案, 共幾個檔案)；都放得下就是 None。"""
+        todo = [t for t in self.tasks if t.state != DONE or t.x in ("wait", "parts", "hold", "run")]
+        bad = lambda ts: next(((w, free, full) for w, free, _, full in self._plan(ts) if full and full + self.reserve > free), None)
+        if not (hit := bad(todo)):
+            return None
+        groups = self.groups(todo)
+        low, high = 0, len(groups)                  # 放得下的組數
+        while high - low > 1:
+            mid = (low + high) // 2
+            low, high = (low, mid) if bad([t for g in groups[:mid] for t in g]) else (mid, high)
+        where, free, full = hit
+        return Path(where).anchor, full, free, sum(len(g) for g in groups[:low]), len(todo)
+
     def space_plan(self, new):
         """加上 new 之後，各磁碟的需求：[(資料夾, 可用, 只下載需要, 含解壓縮需要)]"""
-        todo = [t for t in [*self.tasks, *new] if t.state != DONE or t.x in ("wait", "parts", "hold", "run")]
+        return self._plan([t for t in [*self.tasks, *new] if t.state != DONE or t.x in ("wait", "parts", "hold", "run")])
+
+    def _plan(self, todo):
         where, down, full, peak = {}, {}, {}, {}
         for g in self.groups(todo):
             src = self.drive(g[0].folder)
@@ -1136,20 +1210,47 @@ class Engine(QObject):
         self._fill()
 
     def _hold_for_quota(self, t, wait, busy=False):
-        """額度用完或要求太頻繁：所有等待中的任務一起等到同一個時間。"""
+        """額度用完或要求太頻繁：所有等待中的任務一起等到同一個時間。
+
+        額度的部分不會照網站說的時間（或猜的時間）等到底：實際上常常提早就能下載，
+        所以先等一分鐘就再試，不行再越等越久。
+        """
+        now = time.time()
         wait = min(max(wait, 0), DAY)           # 網站給的數字不合理時，最多等一天
-        until = time.time() + wait + (0 if busy else QUOTA_PAD)
-        if until > self.quota_until:
-            self.quota_until, self.hold_busy = until, busy
-        self.probing, self.probe = False, None
-        log.event(f"{'too many requests' if busy else 'quota used up'}, wait {wait}s")
-        t.say(tr("網站要求放慢，預計 {0} 自動繼續", when_text(self.quota_until)) if self.hold_busy else
-              tr("流量額度用完，預計 {0} 自動繼續", when_text(self.quota_until)))
+        self.probing, self.probe = False, []
+        if busy:
+            until = now + wait
+            if until > self.quota_until:
+                self.quota_until, self.hold_busy = until, True
+            log.event(f"too many requests, wait {wait}s")
+            t.say(tr("網站要求放慢，預計 {0} 自動繼續", when_text(self.quota_until)))
+            return
+        site = now + wait + QUOTA_PAD if wait else 0.0
+        if self.quota_until <= now:             # 同時下載的好幾個一起遇到，只算一次
+            step = QUOTA_STEPS[min(self.quota_tries, len(QUOTA_STEPS) - 1)]
+            self.quota_tries += 1
+            self.quota_until, self.hold_busy = min(now + step, site or now + step), False
+        self.quota_site = site
+        log.event(f"quota refused, site says {wait}s, next try in {self.quota_until - now:.0f}s")
+        t.say(self.quota_text())
+
+    def receiving(self):
+        """有沒有檔案正在接收資料。"""
+        return any(t.state == RUN and t.sock is not None for t in self.tasks)
+
+    def quota_text(self):
+        """額度等待中的說明，清單的紀錄和視窗下方共用。"""
+        until = when_text(self.quota_until)
+        if self.receiving():
+            return tr("網站暫時不讓更多檔案同時下載，預計 {0} 自動再試", until)
+        if self.quota_site > self.quota_until + 1:
+            return tr("流量額度用完，網站說 {0} 恢復，會提早在 {1} 先試", when_text(self.quota_site), until)
+        return tr("流量額度用完，預計 {0} 自動再試", until)
 
     def retry_quota(self):
-        """使用者換了網路，或不想等。"""
-        if self.quota_until:
-            self.quota_until = 1.0              # 已經過去的時間，交給 _fill 重新開始
+        """使用者按「立即重試」或「開始」：不再等，馬上開始到設定的數量。"""
+        if self.quota_until and not self.hold_busy:
+            self.quota_until, self.quota_tries, self.probing, self.probe = 0.0, 0, True, []
             self._fill()
 
     # ---------- 重新下載 ----------
@@ -1191,7 +1292,7 @@ class Engine(QObject):
                     self._number(g[0])
         for t in tasks:
             t.swap, t.x_want = True, "yes" if unzip else "no"
-            t.x = t.x_note = t.x_why = t.x_dir = t.fail = t.note = t.old = ""
+            t.x = t.x_note = t.x_why = t.x_dir = t.fail = t.note = t.old = t.pw_bad = ""
             t.x_own, t.x_need, t.x_pct, t.x_tried, t.kept, t.held, t.start_at = False, 0, 0, 0, False, False, None
             try:
                 if there(t.part):
@@ -1814,15 +1915,20 @@ class Engine(QObject):
 
     @contextmanager
     def _open(self, t, stop, have):
-        """開始接收檔案；產生 (回應, 內容是否已解密)。連線一開始就被切斷時，依序改用其他下載方式。"""
-        error = None
+        """開始接收檔案；產生 (回應, 內容是否已解密)。
+
+        連線一開始就被切斷，或這種方式的額度用完時，依序改用其他下載方式（和瀏覽器開啟 transfer.it 網頁時相同）。
+        每一種都說額度用完才真的等待。
+        """
+        error = quota = None                    # quota：網站說要等的秒數，0 表示沒說
         for _ in range(ROUTES):
             try:
                 url, plain = self.client.source(t.xh, t.handle, t.token, t.route, t.parts[-1])
             except SiteError as e:
                 if e.code == QUOTA:
-                    raise Quota(QUOTA_WAIT) from e
-                if error is None:
+                    quota = quota or QUOTA_WAIT
+                    log.event(f"download route {t.route}: quota (api)")
+                elif error is None and quota is None:
                     raise
                 t.route = (t.route + 1) % ROUTES        # 備用的方式不能用，換下一種
                 continue
@@ -1840,14 +1946,29 @@ class Engine(QObject):
                 t.route = (t.route + 1) % ROUTES
                 continue
             try:
-                if error is not None:
-                    log.event(f"download route {t.route} works")
-                    t.say(tr("下載伺服器中斷連線，已改用網頁的下載方式"))
-                yield r, plain
+                if r.status_code == 509:
+                    left = r.headers.get("X-MEGA-Time-Left", "")
+                    quota = max(quota or 0, int(left) if left.isdigit() else QUOTA_WAIT)
+                elif quota is None or r.status_code == 416 or r.status_code < 400 and not self._not_file(r, plain, t, have):
+                    if quota is not None or error is not None:
+                        log.event(f"download route {t.route} works")
+                        t.say(tr("一般下載的額度用完，已改用網頁的下載方式") if quota is not None else tr("下載伺服器中斷連線，已改用網頁的下載方式"))
+                    yield r, plain
+                    return
+                log.event(f"download route {t.route}: HTTP {r.status_code}")
+                t.route = (t.route + 1) % ROUTES
             finally:
                 cm.__exit__(None, None, None)
-            return
+        if quota is not None:
+            raise Quota(quota)
         raise Refused(str(error)) from error
+
+    @staticmethod
+    def _not_file(r, plain, t, have):
+        """網頁的下載方式回傳的不是檔案，例如錯誤代碼。"""
+        size = r.headers.get("content-length", "")
+        page = r.headers.get("content-type", "").startswith(("text/", "application/json"))
+        return plain and r.status_code < 300 and (page if not size else size != str(t.size - (have if r.status_code == 206 else 0)))
 
     def _fetch(self, t, stop):
         part = long_path(t.part)
@@ -1863,9 +1984,6 @@ class Engine(QObject):
         have -= have % 16
         t.done = have
         with self._open(t, stop, have) as (r, plain):
-            if r.status_code == 509:
-                left = r.headers.get("X-MEGA-Time-Left", "")
-                raise Quota(int(left) if left.isdigit() else QUOTA_WAIT)
             if r.status_code == 429 or r.status_code == 503 and r.headers.get("Retry-After"):
                 raise Busy(retry_after(r.headers.get("Retry-After")))
             if have and (r.status_code == 416 or r.status_code == 206 and not self._range_ok(r, have, t.size)):
@@ -1875,9 +1993,7 @@ class Engine(QObject):
             if r.status_code >= 400:
                 t.route = (t.route + 1) % ROUTES
             r.raise_for_status()
-            size = r.headers.get("content-length", "")
-            page = r.headers.get("content-type", "").startswith(("text/", "application/json"))
-            if plain and r.status_code < 300 and (page if not size else size != str(t.size - (have if r.status_code == 206 else 0))):
+            if self._not_file(r, plain, t, have):
                 t.route = (t.route + 1) % ROUTES        # 回傳的不是檔案，例如錯誤代碼
                 raise Refused("unexpected size")
             if have and r.status_code != 206:

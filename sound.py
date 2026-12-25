@@ -10,7 +10,7 @@ from pathlib import Path
 import log
 
 RATE, MAX_BYTES = 44100, 5 * 1024**2            # 自選音效檔的大小上限
-EVENTS = {"link": "", "file": "", "all": "chime", "fail": "low"}     # 各種情況預設的聲音；空字串是不播放
+EVENTS = {"link": "ding", "file": "ding", "all": "chime", "fail": "low"}     # 各種情況預設的聲音；空字串是不播放
 TONES = {                                       # 名稱：[(頻率, 開始秒數, 長度)]
     "ding": [(1319, 0, 0.35)],
     "chime": [(880, 0, 0.45), (1175, 0.16, 0.6)],

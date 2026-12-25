@@ -123,7 +123,13 @@ The link no longer works, and retrying won't help. Ask the sender for a new one.
 
 ### "Transfer quota used up"
 
-This is a limit of the site, not a fault. The bottom of the window shows when downloads should resume, and they continue where they stopped. If you switch to another network, click "Try now".
+This is a limit of the site, not a fault. When the regular download quota runs out, BeeGet switches to the website's own download method, the same one your browser uses. If that is refused too, it tries again after 1 minute, then waits longer each time, up to 30 minutes. Downloads continue where they stopped.
+
+If you don't want to wait, click "Start", or "Try now" at the bottom of the window. BeeGet starts as many files as you have set.
+
+### "The site is not allowing more files at once"
+
+Files already downloading continue, but the site refused the others. BeeGet tries again every 1 to 2 minutes. If this happens often, lower the number of simultaneous downloads.
 
 ### "The site asked to slow down"
 
@@ -310,7 +316,7 @@ Only the same Windows account on the original computer can read them. Enter them
 
 ### I want the default settings back
 
-Exit BeeGet and delete `settings.ini`. The download list is not affected.
+Open Options and click "Restore defaults" at the bottom. Your download list, passwords and history are not affected.
 
 ### A blue bar stays above the list
 
@@ -318,7 +324,7 @@ This is the countdown for "While I use the PC". It means slower downloads or pau
 
 ### No sound is played
 
-1. In "Options → Advanced → Notifications", check that the event is not set to "None", then press "Play". By default only finishing everything and failures play a sound.
+1. In "Options → Advanced → Notifications", check that the event is not set to "None", then press "Play".
 2. By default nothing plays while a video or game is in full screen.
 3. If "Play" is silent too, check that BeeGet is not muted in the Windows volume mixer.
 

@@ -170,6 +170,7 @@ def test_whole_set_is_not_asked(w, monkeypatch):
         def __init__(self, *a): asked.append(1)
         def exec(self): return 0
         def deleteLater(self): pass
+        def setWindowModality(self, m): pass
     monkeypatch.setattr(M, "PickDialog", Pick)
     assert w.choose([*parts, task(A, "說明.txt", "9")]) == [] and asked
 

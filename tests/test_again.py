@@ -261,7 +261,8 @@ def test_password_length(w):  # noqa: F811
 def test_noises(w, monkeypatch):  # noqa: F811
     heard = []; monkeypatch.setattr(sound, "play", lambda name, volume: heard.append(name)); full = [False]; monkeypatch.setattr(M.system, "full_screen", lambda: full[0])
     a, b = task(A), task(B); a.state = E.DONE; b.state = E.FAIL; w.engine.tasks = [a, b]; w.heard = None; w.make_noise(); assert not heard      # 開啟時原本就有的
-    c = task(C); c.state = E.RUN; w.engine.tasks.append(c); w.make_noise(); c.state = E.DONE; w.make_noise(); assert not heard  # 單一檔案預設不播放
+    c = task(C); c.state = E.RUN; w.engine.tasks.append(c); w.make_noise(); c.state = E.DONE; w.make_noise(); assert heard == ["ding"]  # 單一檔案預設是短音
+    heard.clear(); w.settings.setValue("snd_file", ""); c.state = E.RUN; w.make_noise(); c.state = E.DONE; w.make_noise(); assert not heard      # 可以改成不播放
     w.settings.setValue("snd_file", "ding"); c.state = E.RUN; w.make_noise(); c.state = E.DONE; w.make_noise(); assert heard == ["ding"]
     w.noise = {"file", "all"}; w.hear(); w.noise = {"all", "fail", "link"}; w.hear(); assert heard == ["ding", "chime", "low"]     # 同時發生只播一個
     full[0] = True; w.noise = {"all"}; w.hear(); assert len(heard) == 3
