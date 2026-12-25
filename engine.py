@@ -314,6 +314,7 @@ class Task:
     sock: object = None              # 下載中的連線，電腦喚醒後用來中斷已經失效的連線
     lock: str = ""                   # 連結需要下載密碼，還沒讀到檔案：need（還沒輸入）、wrong（輸入錯誤）
     fail: str = ""                   # 失敗原因，顯示在狀態欄
+    ended: float | None = None       # 完成的時間；有解壓縮的，是解壓縮完成的時間
     warned: int = 0                  # 已提醒過「幾天內到期」；0 表示還沒
     memo: str = ""                   # 使用者寫的用途
     message: str = ""                # 寄件人的留言
@@ -328,12 +329,13 @@ class Task:
     x_why: str = ""                  # 解壓縮沒有成功的完整說明
     x_dir: str = ""
     x_own: bool = False              # x_dir 整個都是這次解出來的，沒有併入原有的資料夾
+    x_unsure: bool = False           # 無法確認用到哪些分割檔，清理壓縮檔時要略過
     x_need: int = 0
     x_pct: int = 0
 
     SAVED = ("link", "xh", "handle", "key", "size", "folder", "parts", "token", "expiry", "uploaded", "state",
              "x", "x_note", "x_dir", "x_need", "held", "start_at", "join",
-             "title", "bare", "batch", "lock", "fail", "warned", "x_why", "memo", "message", "x_own", "swap", "x_want")
+             "title", "bare", "batch", "lock", "fail", "warned", "x_why", "memo", "message", "x_own", "swap", "x_want", "ended", "x_unsure")
     X_TEXT = {"parts": "等其他分割檔", "wait": "等待解壓縮", "ok": "已解壓縮", "skip": "未解壓縮", "hold": "等待空間"}
 
     @property
@@ -1156,6 +1158,7 @@ class Engine(QObject):
         if state == "conflict":
             self._move_aside(t)
         if state == DONE:
+            t.ended = time.time()
             old = self.history.get(t.id)        # 重新下載時沒有寫用途，沿用以前的
             more = {k: v for k, v in (("title", t.title if t.title != "transfer" else ""), ("message", t.message)) if v}
             self.history[t.id] = row_of(t.name, t.size, int(time.time()), str(t.path), t.memo or (full_row(old)[4] if old else ""), more)
@@ -1413,6 +1416,7 @@ class Engine(QObject):
             dest, used = result
             for t in g[:used]:
                 t.x, t.x_dir, t.x_note, t.x_why, t.x_own = "ok", dest, "", "", self.x_info.get("own", False)
+                t.ended, t.x_unsure = now, used is None
                 if t.id in self.history:        # 壓縮檔可能會刪除，下載紀錄改指向解開後的資料夾
                     name, size, when, _, memo, more = full_row(self.history[t.id])
                     if t is g[0] and self.x_info.get("files", ([], 0))[0]:     # 分割檔只記在第一個
@@ -1466,6 +1470,12 @@ class Engine(QObject):
             except OSError as e:
                 t.say(tr("壓縮檔沒有刪除：{0}", e.strerror or e))
         self._free.clear()
+
+    def spent(self):
+        """已經解壓縮成功、解開的檔案也還在，可以清理的壓縮檔；回傳 (任務, 因為無法確認而略過幾個)。"""
+        ok = [t for t in self.tasks if t.state == DONE and t.x == "ok" and extractor.volume_of(t.name) and t not in self.x_group and there(t.path)]
+        sure = [t for t in ok if not t.x_unsure and t.x_dir and there(t.x_dir)]
+        return sure, len(ok) - len(sure)
 
     # ---------- 統計 ----------
     def count(self, size):
@@ -1706,7 +1716,7 @@ class Engine(QObject):
             isinstance(p, str) and p not in ("", ".", "..") and not re.search(r"[\\/]", p) for p in t.parts)
         numbers = isinstance(t.size, int) and t.size >= 0 and isinstance(t.key, list) and (
             bool(t.lock) or len(t.key) == 8 and all(isinstance(x, int) for x in t.key))
-        for key in ("expiry", "uploaded", "start_at"):      # 日期壞了只清掉日期，任務要留著
+        for key in ("expiry", "uploaded", "start_at", "ended"):      # 日期壞了只清掉日期，任務要留著
             setattr(t, key, sane_time(getattr(t, key)))
         if not (names and numbers and t.state in (WAIT, RUN, PAUSE, DONE, FAIL)
                 and all(isinstance(x, str) for x in (t.link, t.xh, t.handle, t.folder, t.x, t.memo, t.message))):
@@ -1742,6 +1752,12 @@ class Engine(QObject):
             self.load_stats()
         if not self.state_file:
             return
+        self._load_tasks()
+        for t in self.tasks:                    # 舊的清單沒有完成時間，從下載紀錄找
+            if t.state == DONE and not t.ended and t.id in self.history:
+                t.ended = sane_time(self.history[t.id][2])
+
+    def _load_tasks(self):
         if not self.state_file.exists():
             return                              # 第一次使用，或使用者自己刪除來清空清單
         bad, whole = 0, False

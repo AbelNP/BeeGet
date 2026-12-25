@@ -458,18 +458,15 @@ def test_toolbar_buttons(tmp_path, old):
     w = M.MainWindow(E.Engine(), s)
     assert w.a_quit in w.bar.actions() and w.a_open not in w.bar.actions() and w.a_off not in w.bar.actions()
     names = lambda w: [a.text() for a in w.bar.actions() if a.text()]
-    assert (w.a_stats in w.bar.actions()) is old and not {w.a_up, w.a_down} & set(w.bar.actions()) and w.a_up in w.actions()     # 上移、下移預設不顯示
+    assert (w.a_stats in w.bar.actions()) and not {w.a_up, w.a_down} & set(w.bar.actions()) and w.a_up in w.actions()     # 上移、下移預設不顯示
     w.extras["stats"][0].trigger()
-    assert (w.a_stats in w.bar.actions()) is not old and w.a_stats in w.actions()       # 隱藏後快速鍵仍可用
+    assert w.a_stats not in w.bar.actions() and w.a_stats in w.actions()       # 隱藏後快速鍵仍可用
     acts = w.bar.actions()
     assert not any(a.isSeparator() and b.isSeparator() for a, b in zip(acts, acts[1:]))
     s.sync(); w.timer.stop()
     v = M.MainWindow(E.Engine(), s); v.timer.stop()
     assert names(v) == names(w)
-    if old:
-        assert names(v) == ["新增", "開始", "暫停", "移除", "選項", "結束"]
-    else:
-        assert names(v) == ["新增", "開始", "暫停", "移除", "統計", "選項", "結束"]
+    assert names(v) == ["新增", "開始", "暫停", "移除", "選項", "結束"]
     v.a_off.setChecked(True)
     assert v.a_off in v.bar.actions() and v.settings.value("toolbar") == w.settings.value("toolbar")       # 開啟時一定看得到
     v.a_off.setChecked(False)
@@ -668,7 +665,6 @@ def test_toolbar_always_fits(window, width):
 
 
 def test_stats_button_and_menu(window, monkeypatch):
-    window.extras["stats"][0].trigger()
     acts = window.bar.actions()
     assert acts[acts.index(window.a_opt) - 1] is window.a_stats         # 工具列：在「選項」前面
     assert any(window.a_stats in m.menu().actions() for m in window.menuBar().actions())

@@ -268,7 +268,7 @@ What you can do:
 
 1. Free up some space. BeeGet then continues by itself.
 2. Choose another disk when you add a link.
-3. In "Options", set "After extraction" to delete the archive. This cannot be undone.
+3. In "Options", set "After extraction" to delete the archive (the default). This cannot be undone. For archives you kept earlier, use "Tools → Delete extracted archives".
 4. Empty the Recycle Bin. Files in it still use space.
 
 
@@ -330,7 +330,7 @@ This is the countdown for "While I use the PC". It means slower downloads or pau
 
 ### Buttons are missing from the toolbar
 
-Right-click the toolbar to add "Up", "Down", "Folder", "When done: shut down" and "Stats". Everything is still available from the menus.
+Right-click the toolbar to add "Up", "Down", "Folder" and "When done: shut down". Everything is still available from the menus.
 
 ### A window is too large, too small or off the screen
 
