@@ -317,8 +317,7 @@ def group_title(t):
 
 class Group:
     """同一個連結的檔案，在清單上收成一組。欄位和 Task 相同，才能共用顯示方式。"""
-    x = lock = ""
-    x_pct = 0
+    lock = ""
 
     def __init__(self, link):
         self.link, self.tasks = link, []       # 目前這個分類看得到的檔案
@@ -348,14 +347,25 @@ class Group:
         return next(s for s in (RUN, FAIL, WAIT, PAUSE, DONE) if s in have)
 
     @property
+    def x(self):
+        """整組都下載完之後，解壓縮進行到哪裡；沒有要解的就是空字串。"""
+        have = {t.x for t in self.whole} if all(t.state == DONE for t in self.whole) else ()
+        return next((x for x in ("run", "wait", "hold", "parts") if x in have), "")
+
+    @property
+    def x_pct(self):
+        return max((t.x_pct for t in self.whole if t.x == "run"), default=0)
+
+    @property
     def status(self):
         n = sum(t.state == DONE for t in self.whole)
         bad = sum(t.state == FAIL or t.x == "fail" for t in self.whole)
-        return tr("{0} 個失敗", bad) if bad else tr("完成 {0}/{1}", n, len(self.whole)) if n < len(self.whole) else tr("已完成")
+        return tr("{0} 個失敗", bad) if bad else tr("完成 {0}/{1}", n, len(self.whole)) if n < len(self.whole) else next(
+            t.status for t in self.whole if t.x == self.x and t.x_pct == (self.x_pct if self.x == "run" else t.x_pct)) if self.x else tr("已完成")
 
     @property
     def color(self):
-        return "red" if any(t.state == FAIL or t.x == "fail" for t in self.whole) else STATE_COLOR[self.state]
+        return "red" if any(t.state == FAIL or t.x == "fail" for t in self.whole) else X_COLOR[self.x] if self.x else STATE_COLOR[self.state]
 
 
 def units(tasks, grouped):

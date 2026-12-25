@@ -240,3 +240,23 @@ def test_typed_passwords_lose_blanks_too(monkeypatch):
     monkeypatch.setattr(M.QInputDialog, "exec", lambda self: M.QDialog.Accepted)
     monkeypatch.setattr(M.QInputDialog, "textValue", lambda self: " abc\u200b ")
     assert M.ask_secret(None, "", "") == "abc"
+
+
+def test_group_row_tells_about_extraction(window):
+    link = "https://transfer.it/t/" + "g" * 12
+    ts = [E.Task(link, "g" * 12, f"{i}", [0] * 8, 100, "x", ["t", f"v.part{i}.rar"], state=E.DONE, done=100, x="wait") for i in range(3)]
+    g = M.Group(link); g.tasks = g.whole = ts
+    assert g.status == "等待解壓縮" and M.X_COLOR["wait"] == g.color
+    for t in ts:
+        t.x = "run"
+    assert g.status == "解壓縮中" and g.x_pct == 0 and g.color == "blue"
+    for t in ts:
+        t.x_pct = 58
+    assert g.status == "解壓縮 58%" and g.x_pct == 58
+    for x, text in (("parts", "等其他分割檔"), ("hold", "等待空間")):
+        ts[0].x = x; ts[1].x = ts[2].x = "ok"; assert g.status == text
+    ts[0].x = "ok"; assert g.status == "已完成" and g.x == "" and g.color == "green"
+    ts[1].x = "fail"; assert g.status == "1 個失敗" and g.color == "red"
+    ts[1].x, ts[2].x, ts[2].state = "wait", "", E.WAIT; assert g.status == "完成 2/3" and g.x == ""          # 還有沒下載完的，先看下載
+    window.engine.tasks = ts; ts[2].state = E.DONE; window.model.refresh(); m = window.model; window.show()
+    assert m.data(m.index(0, 6), Qt.DisplayRole) == "等待解壓縮"; window.view.grab()
