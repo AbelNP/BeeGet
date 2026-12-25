@@ -186,8 +186,8 @@ def test_expiry_is_short_but_never_ambiguous(window):
     soon, far, gone = (task("a", expiry=now + d * 86400 + 60) for d in (9, 400, -400))
     for t in (soon, far, gone):                                 # 清單上只寫還剩幾天，提示才有日期
         assert M.expiry_text(t, True).startswith(time.strftime("%Y-%m-%d", time.localtime(t.expiry)) + "（")
-    assert [M.expiry_text(t) for t in (soon, far, gone)] == ["剩 9 天", "剩 400 天", "已過期"]
-    up = task("u", uploaded=now); assert M.expiry_text(up) == "未知" and "上傳" in M.expiry_text(up, True)
+    assert [M.expiry_text(t) for t in (soon, far, gone)] == [time.strftime("%m-%d（剩 9 天）", time.localtime(soon.expiry)), time.strftime("%Y-%m-%d", time.localtime(far.expiry)), time.strftime("%m-%d（已過期）", time.localtime(gone.expiry))]
+    up = task("u", uploaded=now); assert M.expiry_text(up) == time.strftime("%m-%d 上傳", time.localtime(now)) and "上傳" in M.expiry_text(up, True)
     assert [M.brief(x) for x in (None, 7, 224, 3723, 40000)] == ["", "0:07", "3:44", "1:02:03", "11:06:40"]
     window.engine.tasks = [far, task("b")]; m = window.model; m.grouped = False; m.refresh()
     tips = [m.data(m.index(r, 5), Qt.ToolTipRole) for r in (0, 1)]
@@ -215,7 +215,28 @@ def test_old_widths_move_to_new_defaults(window):
     s.remove("columns_merged"); s.setValue("columns", ["84", "200", "78", "74", "140", "186", "150"])
     window.load_layout(); QApplication.processEvents()
     assert widths(window) == [new[0], 200, *new[2:]]            # 自己調過的進度欄保留
+    s.remove("columns_dates"); s.setValue("columns", ["78", "100", "78", "136", "80", "180", "130"])
+    window.load_layout(); QApplication.processEvents(); assert widths(window) == new        # 上一版的到期日欄放不下上傳日期
     window.view.setColumnWidth(1, 84); side = window.split.sizes()[0]
     for _ in range(5):                                          # 換過之後，設成舊的數字也要記得；反覆開關不會越變越窄
         window.save_layout(); window.load_layout(); QApplication.processEvents()
     assert widths(window)[0] == 84 and abs(window.split.sizes()[0] - side) <= 5
+
+
+def test_passwords_lose_blanks_at_both_ends(window):
+    for x in (" pw 1 ", "pw 1\r\n", "\n\tpw 1\n", "\u3000pw 1\xa0", "\u200bpw 1\ufeff", "\u202apw 1\u202c", "\u2060 \u200b pw 1 \u200b \n", "密碼： \u200bpw 1\u200b "):
+        assert M.copied_password(x) == "pw 1", repr(x)              # 中間的空格保留
+    for x in ("", " \n", "\u200b\ufeff"):
+        assert M.copied_password(x) == ""
+    link = "https://transfer.it/t/" + "a" * 12
+    for x in (f"{link}\n密碼：\u200babc\u200b\n", f"{link} | \ufeffabc \u200b"):
+        assert M.parse_links(x) == [(link, "abc")], repr(x)
+    d = window.open_adder(); d.add_pairs([(link, "")]); d.table.item(0, 1).setText("\u200b abc \n")
+    assert d.pairs() == [(link, "abc")]
+
+
+def test_typed_passwords_lose_blanks_too(monkeypatch):
+    M.make_app()
+    monkeypatch.setattr(M.QInputDialog, "exec", lambda self: M.QDialog.Accepted)
+    monkeypatch.setattr(M.QInputDialog, "textValue", lambda self: " abc\u200b ")
+    assert M.ask_secret(None, "", "") == "abc"

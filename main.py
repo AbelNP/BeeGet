@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from collections import deque
 from datetime import date, datetime, timedelta
@@ -21,7 +22,7 @@ from pathlib import Path
 from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QItemSelectionModel, QLibraryInfo, QLockFile, QMimeData, QModelIndex, QObject, QPoint, QPointF, QRectF,
                             QSettings, QSize, QStringListModel, QStandardPaths, QStorageInfo, Signal, Qt, QTime, QTimer, QTranslator, QUrl)
 from PySide6.QtGui import (QAction, QColor, QCursor, QDesktopServices, QFont, QGuiApplication, QIcon,
-                           QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QTextCursor)
+                           QKeySequence, QPainter, QPainterPath, QPalette, QPen, QPixmap, QLinearGradient, QFontMetricsF, QTextCursor)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket, QNetworkInformation
 from PySide6.QtWidgets import (QInputDialog, QApplication, QTextBrowser, QCheckBox, QComboBox, QCompleter, QDateTimeEdit, QDoubleSpinBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
@@ -79,9 +80,21 @@ def clean_link(m):
     return "https://transfer.it/t/" + m[0][-12:]
 
 
+def trim(text):
+    """去掉密碼最前和最後的空白、換行，以及從網頁或聊天軟體帶來、看不見的字元。中間的保留。"""
+    a, b = 0, len(text)
+    blank = lambda c: c.isspace() or unicodedata.category(c) in ("Cf", "Cc")
+    while a < b and blank(text[a]):
+        a += 1
+    while b > a and blank(text[b - 1]):
+        b -= 1
+    return text[a:b]
+
+
 def whole_password(text):
     """標籤後面那一行裡的密碼。密碼可以有空格；後面接著說明文字時只取第一段。"""
-    text = re.split(r"\s{2,}|\t|\s+[|｜(]|\s*[，。；（]|\s+(?=(?:下載|下载|解壓縮?|解压缩?)?(?:密碼|密码)|提取[碼码])", text.strip(), maxsplit=1)[0]
+    text = re.split(r"\s{2,}|\t|\s+[|｜(]|\s*[，。；（]|\s+(?=(?:下載|下载|解壓縮?|解压缩?)?(?:密碼|密码)|提取[碼码])", trim(text), maxsplit=1)[0]
+    text = trim(text)
     first, *rest = text.split() or [""]
     plain = rest and len(rest) < 4 and not any(CJK.search(x) or "://" in x for x in rest) and not PASSWORD.search(" ".join(rest))
     return text if plain else first
@@ -109,7 +122,7 @@ def parse_links(text, notes=False):
         rest = without_download_password(rest)
         pw = UNZIP_PW.search(rest) or PASSWORD.search(rest)
         bar = re.match(r"[^\S\n]*\|[^\S\n]*([^|\n]+)", rest)
-        value = whole_password(pw[1]) if pw else bar[1].strip() if bar and "到期" not in bar[1] else ""
+        value = whole_password(pw[1]) if pw else trim(bar[1]) if bar and "到期" not in bar[1] else ""
         link = clean_link(m)
         if value or link not in found:
             found[link] = value
@@ -144,7 +157,7 @@ def default_folder():
 
 def copied_password(text):
     """從單獨複製的文字取出解壓縮密碼，去掉「密碼：」等標籤。不像密碼，或寫明是下載密碼時回傳空字串。"""
-    t = text.strip()
+    t = trim(text)
     if DOWNLOAD_PW.match(t):
         return ""
     m = UNZIP_PW.fullmatch(t) or LABELED.fullmatch(t)
@@ -225,11 +238,16 @@ def left_text(ts):
 
 
 def expiry_text(t, full=False):
-    """到期日。清單上只顯示還剩幾天，檔名才有空間。full：完整的日期，用在提示。"""
+    """到期日；不知道就顯示上傳日期。清單上不顯示年份，檔名才有空間；很久以後的日期只顯示年月日。full：完整內容，用在提示。"""
     ts = t.expiry
     if not ts:
-        return tr("未知（{0:%m-%d} 上傳）", datetime.fromtimestamp(t.uploaded)) if full and t.uploaded and not t.lock else tr("未知")
-    return tr("{0:%Y-%m-%d}（{1}）", datetime.fromtimestamp(ts), left_text(ts)) if full else left_text(ts)
+        if not t.uploaded or t.lock:            # 還沒讀到檔案資訊時，沒有真正的上傳日期
+            return tr("未知")
+        return tr("未知（{0:%m-%d} 上傳）" if full else "{0:%m-%d} 上傳", datetime.fromtimestamp(t.uploaded))
+    when = datetime.fromtimestamp(ts)
+    if not full and ts - time.time() >= 300 * 86400:
+        return f"{when:%Y-%m-%d}"
+    return tr("{0:%Y-%m-%d}（{1}）" if full else "{0:%m-%d}（{1}）", when, left_text(ts))
 
 
 def is_over(t):
@@ -406,10 +424,9 @@ class TaskModel(QAbstractTableModel):
         return [] if self.flat else [g for g in self.groups.values() if g.link not in self.closed]
 
     def fold_all(self, on):
-        """on：全部收合，否則全部展開。正在下載的先保持展開；只剩下它們時，再按一次才一起收合。"""
-        opened = self.open_groups()
-        self.closed = (self.closed | {g.link for g in [g for g in opened if g.state != RUN] or opened} if on else
-                       self.closed - {g.link for g in self.groups.values()})
+        """on：全部收合，否則全部展開。正在下載的也一起。"""
+        links = {g.link for g in self.groups.values()}
+        self.closed = self.closed | links if on else self.closed - links
         self.refresh()
 
     def layout(self):
@@ -707,35 +724,78 @@ class StatusDelegate(CellDelegate):
 
 
 class SpeedGraph(QWidget):
-    """工具列右側的即時速度圖。"""
+    """工具列右側的即時速度：大字是現在的速度，下面是最近一分鐘的最高速度，背景是這一分鐘的變化。
+    下載中是藍色，放慢時是橘色，沒有下載時只有灰色文字。視窗變窄時可以縮到 SLIM 這麼寬。"""
+    WIDE, SLIM = 190, 120
 
     def __init__(self):
         super().__init__()
-        self.setFixedSize(190, 46)
+        self.setFixedSize(self.WIDE, 46)
         self.points = deque([0.0] * 60, 60)
+        self.slow = False
+        self.tell()
 
-    def push(self, v):
+    def push(self, v, slow=False):
         self.points.append(v)
+        self.slow = slow
+        self.tell()
         if self.isVisible():
             self.update()
 
+    def words(self):
+        """(數字, 單位, 第二行)"""
+        now, top = self.points[-1], max(self.points)
+        number, unit = human(now, True).split(" ") if now else ("0", "MB")
+        return number, unit + "/s", tr("最高 {0}/s", human(top, True)) if top else tr("沒有下載")
+
+    def tell(self):
+        number, unit, note = self.words()
+        self.setAccessibleName(f"{number} {unit}")
+        self.setToolTip(tr("目前的總速度。曲線和最高速度是最近一分鐘的") + ("\n" + tr("橘色表示現在有放慢下載") if self.slow else ""))
+
+    def curve(self, r):
+        """最近一分鐘的平滑曲線；先取三秒平均，線條才不會抖動。"""
+        v = list(self.points)
+        v = [sum(v[max(0, i - 2):i + 1]) / len(v[max(0, i - 2):i + 1]) for i in range(len(v))]
+        top, step = max(max(v) * 1.1, 1), r.width() / (len(v) - 1)
+        q = [QPointF(r.left() + i * step, r.bottom() - x / top * r.height()) for i, x in enumerate(v)]
+        path = QPainterPath(q[0])
+        for i in range(len(q) - 1):
+            before, after = q[max(0, i - 1)], q[min(len(q) - 1, i + 2)]
+            path.cubicTo(q[i] + (q[i + 1] - before) / 6, q[i + 1] - (after - q[i]) / 6, q[i + 1])
+        return path
+
     def paintEvent(self, _):
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
         r = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
-        p.setPen(QColor(color("line"))); p.setBrush(QColor(color("back"))); p.drawRoundedRect(r, 6, 6)
-        top = max(max(self.points) * 1.25, 1)
-        left = r.left() + 80                    # 左邊留給文字，不和曲線重疊
-        step = (r.right() - 1 - left) / 59
-        pts = [QPointF(left + i * step, r.bottom() - 1 - v / top * (r.height() - 4)) for i, v in enumerate(self.points)]
-        area = QPainterPath(QPointF(pts[0].x(), r.bottom() - 1))
-        for q in pts:
-            area.lineTo(q)
-        area.lineTo(pts[-1].x(), r.bottom() - 1)
-        p.setPen(Qt.NoPen); tint = QColor(color("blue")); tint.setAlpha(45); p.setBrush(tint); p.drawPath(area)
-        p.setPen(QPen(QColor(color("blue")), 1.5)); p.drawPolyline(QPolygonF(pts))
-        p.setPen(QColor(color("text")))
-        p.drawText(QRectF(r.left() + 10, r.top(), 68, r.height()), Qt.AlignLeft | Qt.AlignVCenter, f"{human(self.points[-1])}/s")
+        back = QColor(color("back"))
+        p.setPen(QColor(color("line"))); p.setBrush(back); p.drawRoundedRect(r, 8, 8)
+
+        def shade(name, alpha):
+            c = QColor(color(name)); c.setAlpha(alpha)
+            return c
+        if any(self.points):
+            tone = "amber" if self.slow else "blue"
+            inside = QPainterPath(); inside.addRoundedRect(r.adjusted(.5, .5, -.5, -.5), 7, 7)
+            p.save(); p.setClipPath(inside)
+            line = self.curve(r.adjusted(0, 10, 0, -2))
+            area = QPainterPath(line); area.lineTo(r.bottomRight()); area.lineTo(r.bottomLeft()); area.closeSubpath()
+            fill = QLinearGradient(0, r.top(), 0, r.bottom()); fill.setColorAt(0, shade(tone, 95)); fill.setColorAt(1, shade(tone, 12))
+            p.fillPath(area, fill)
+            p.setPen(QPen(QColor(color(tone)), 1.8)); p.setBrush(Qt.NoBrush); p.drawPath(line)
+            end = min(130.0, r.width() * .78)           # 左邊漸層淡出，文字才清楚
+            fade = QLinearGradient(0, 0, end, 0)
+            for at, alpha in ((0, 255), (.6, 232), (1, 0)):
+                fade.setColorAt(at, shade("back", alpha))
+            p.fillRect(QRectF(0, 0, end, self.height()), fade)
+            p.restore()
+        number, unit, note = self.words()
+        big, small = QFont(self.font()), QFont(self.font())
+        big.setPixelSize(18); big.setWeight(QFont.DemiBold); small.setPixelSize(11)
+        p.setFont(big); p.setPen(QColor(color("text" if self.points[-1] else "soft"))); p.drawText(QPointF(11, 22), number)
+        x = 11 + QFontMetricsF(big).horizontalAdvance(number) + 4
+        p.setFont(small); p.setPen(QColor(color("soft"))); p.drawText(QPointF(x, 22), unit); p.drawText(QPointF(11, 38), note)
 
 
 def row_of(*widgets, stretch=None):
@@ -822,7 +882,7 @@ def ask_secret(parent, title, label):
     eye.setToolTip(tr("顯示或隱藏密碼")); eye.setCheckable(True)
     eye.toggled.connect(lambda on: edit.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
     ok = d.exec() == QDialog.Accepted
-    text = d.textValue() if ok else ""
+    text = trim(d.textValue()) if ok else ""
     d.deleteLater()
     return text
 
@@ -1268,7 +1328,7 @@ class AddDialog(QDialog):
     # ---------- 表格 ----------
     def cell(self, r, c):
         it = self.table.item(r, c)
-        return it.text().strip() if it else ""
+        return trim(it.text()) if it else ""
 
     def pairs(self):
         """[(連結, 解壓縮密碼)]，只含格式正確的連結；重複的連結合併。"""
@@ -1296,7 +1356,7 @@ class AddDialog(QDialog):
 
     def share(self, *_):
         """把共用的密碼填給每一個連結。"""
-        pw = self.one_pw.text().strip()
+        pw = trim(self.one_pw.text())
         self.table.blockSignals(True)
         for r in range(self.table.rowCount()):
             if self.cell(r, 0):
@@ -1322,7 +1382,7 @@ class AddDialog(QDialog):
         self.table.blockSignals(True)
         rows = {self.cell(r, 0): r for r in range(self.table.rowCount()) if self.cell(r, 0)}
         for link, pw in pairs:
-            pw = pw or (self.one_pw.text().strip() if self.shared.isChecked() else "") or self.vault.archive.get(link, "")
+            pw = pw or (trim(self.one_pw.text()) if self.shared.isChecked() else "") or self.vault.archive.get(link, "")
             if link in rows:
                 r = rows[link]
                 self.set_row(r, link, pw or self.cell(r, 1))
@@ -1378,7 +1438,7 @@ class AddDialog(QDialog):
 
     def edited(self, item):
         """使用者直接在表格輸入。"""
-        if item.column() == 1 and self.shared.isChecked() and item.text().strip() != self.one_pw.text().strip():
+        if item.column() == 1 and self.shared.isChecked() and trim(item.text()) != trim(self.one_pw.text()):
             self.shared.setChecked(False)       # 在表格裡改了其中一個，就不再共用
         self.check()
         if item.column() == 0 and (m := LINK.fullmatch(self.cell(item.row(), 0))):
@@ -1444,18 +1504,19 @@ class AddDialog(QDialog):
         self.remember()
 
     def capture_password(self, text):
-        """把複製的密碼填給剛加入的全部連結；回傳填了哪些。"""
+        """回傳等待填入的連結；只有一個時直接填入，多個時由主視窗先詢問。"""
         have = dict(self.pairs())
         links = [x for x in self.recent if x in have and not have[x]]     # 已手動填寫的不覆蓋
         if not (self.isVisible() or self.auto) or not links or time.monotonic() > self.until or not copied_password(text):
             return []
         self.recent = []
-        self.apply_password(links, text)
+        if len(links) == 1:
+            self.apply_password(links, text)
         return links
 
     def capture_key(self, text):
         """單獨複製的「下載密碼：…」，記給最近加入的連結。"""
-        m = DOWNLOAD_PW.fullmatch(text.strip())
+        m = DOWNLOAD_PW.fullmatch(trim(text))
         if not m or not (self.isVisible() or self.auto) or not self.latest or time.monotonic() > self.until:
             return False
         link_keys.update(dict.fromkeys(self.latest, whole_password(m[1])))
@@ -2084,7 +2145,7 @@ class OptionsDialog(QDialog):
 
     def common_list(self):
         rows = self.secret if self.common_hidden else self.common.toPlainText().splitlines()
-        return list(dict.fromkeys(x.strip() for x in rows if x.strip()))
+        return list(dict.fromkeys(x for row in rows if (x := trim(row))))
 
     def pick(self, edit):
         d = QFileDialog.getExistingDirectory(self, tr("選擇資料夾"), edit.text())
@@ -2418,7 +2479,7 @@ class AgainDialog(QDialog):
         for link, (xh, token) in links.items():
             self.engine.ask(lambda xh=xh, token=token: self.engine.client.alive(xh, token), lambda got, link=link: self.on_alive(link, got))
         for link, rows in records.items():
-            pw = self.key.text().strip()
+            pw = trim(self.key.text())
             self.engine.ask(lambda link=link: self.engine.look_up(link, pw, default_folder()), lambda got, link=link, rows=rows: self.on_list(link, rows, got))
         self.show_state()
 
@@ -2901,14 +2962,15 @@ class Welcome(QDialog):
 class MainWindow(QMainWindow):
     news = Signal(str, bool)            # (新版本或空字串、「error」, 是否由使用者按的)
     SIZE = QSize(1080, 640)             # 預設大小
-    WIDTHS = {1: 78, 2: 100, 3: 78, 4: 136, 5: 80, 6: 180, "side": 130}     # 預設欄寬，剛好放得下內容，其餘都留給檔名
+    WIDTHS = {1: 78, 2: 100, 3: 78, 4: 136, 5: 128, 6: 180, "side": 130}     # 預設欄寬，剛好放得下內容，其餘都留給檔名
+    SMALLEST, TINY = (440, 300), 620       # 主視窗最小的大小；窄於 TINY 時收起左側分類和右下角的速度上限
     FILTERS = [("未完成", None, "list"), (RUN, RUN, "play"), (WAIT, WAIT, "clock"),
                (PAUSE, PAUSE, "pause"), (DONE, DONE, "check"), (FAIL, FAIL, "fail"), (X_FAIL, X_FAIL, "zipfail")]
 
     def __init__(self, engine, settings, vault=None):
         super().__init__()
         if lang.now == "en":            # 英文的字比較長
-            self.WIDTHS = {**self.WIDTHS, 5: 92, "side": 150}
+            self.WIDTHS = {**self.WIDTHS, 5: 122, "side": 150}
         self.vault = vault or Vault()
         engine.passwords_for = self.passwords_for
         self.adder = self.guide = None
@@ -2959,7 +3021,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(app_title())
         self.setWindowIcon(icon("app"))
         self.resize(self.SIZE)
-        self.setMinimumSize(860, 480)
+        self.setMinimumSize(*self.SMALLEST)
         self.setAcceptDrops(True)
         self._actions()
         self._toolbar()
@@ -3070,7 +3132,7 @@ class MainWindow(QMainWindow):
         self.a_normal = act(tr("恢復正常下載"), None, lambda: self.for_a_while(""))
         self.a_normal.setEnabled(False)
         self.a_again = act(tr("重新下載…"), None, self.again, None, tr("從頭下載已完成的檔案，例如檔案損壞或被刪除時"))
-        self.a_fold = act(tr("全部收合"), None, lambda: self.fold_all(True), None, tr("正在下載的先保持展開，再按一次才會收合"))
+        self.a_fold = act(tr("全部收合"), None, lambda: self.fold_all(True))
         self.a_unfold = act(tr("全部展開"), None, lambda: self.fold_all(False))
         self.a_history = act(tr("下載紀錄"), None, self.show_history, "Ctrl+H")
         self.a_stats = act(tr("統計"), "stats", lambda: self.show_history(0), None, tr("今天、本月和全部的下載量，以及每天、每月的長條圖"))
@@ -3115,18 +3177,18 @@ class MainWindow(QMainWindow):
         bar.addAction(self.a_quit)
         gap = QWidget(); gl = QHBoxLayout(gap); gl.setContentsMargins(0, 0, 0, 0); gl.addStretch()
         bar.addWidget(gap)
-        bar.addWidget(QLabel(tr("同時下載 ")))
+        jobs = [bar.addWidget(QLabel(tr("同時下載 ")))]
         self.jobs = QSpinBox(minimum=1, maximum=20, value=self.settings.value("jobs", 3, int), suffix=tr(" 個"))
         self.jobs.setFixedWidth(74); self.jobs.setFocusPolicy(Qt.ClickFocus)
         self.jobs.valueChanged.connect(lambda n: (self.settings.setValue("jobs", n), self.engine.set_jobs(n)))
-        bar.addWidget(self.jobs)
+        self.a_jobs = jobs + [bar.addWidget(self.jobs)]
         pad = QWidget(); pad.setFixedWidth(12); bar.addWidget(pad)
         self.graph = SpeedGraph()
         self.a_graph = bar.addWidget(self.graph)
         self.bar = bar
-        # 預設只放最常用的；用過舊版的人保留上移、下移和統計
+        # 預設只放最常用的；用過舊版的人保留統計
         if not self.settings.contains("toolbar"):
-            self.settings.setValue("toolbar", "up,down,stats" if self.settings.contains("geometry") else "none")
+            self.settings.setValue("toolbar", "stats" if self.settings.contains("geometry") else "none")
         shown = str(self.settings.value("toolbar")).split(",")
         self.extras = {}                # {名稱: (選單上的勾選項目, 動作, 放在誰前面)}
         for key, a, before in (("up", self.a_up, self.a_del), ("down", self.a_down, self.a_del), ("folder", self.a_open, self.a_opt),
@@ -3173,6 +3235,7 @@ class MainWindow(QMainWindow):
         v.setItemDelegateForColumn(6, status)
         v.setSelectionBehavior(QTableView.SelectRows)
         v.setShowGrid(False); v.setWordWrap(False)
+        v.setTextElideMode(Qt.ElideMiddle)      # 檔名太長時縮短中間，才看得到開頭、分割檔編號和副檔名
         v.setTabKeyNavigation(False)
         v.verticalHeader().hide(); v.verticalHeader().setDefaultSectionSize(36)
         v.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -3305,7 +3368,7 @@ class MainWindow(QMainWindow):
             w.setMinimumWidth(1)            # 視窗很窄時可以縮，不要把視窗撐大
             row.addWidget(w)
         row.addStretch(1)
-        self.statusBar().addPermanentWidget(QLabel(tr("速度上限")))
+        self.limit_name = QLabel(tr("速度上限")); self.statusBar().addPermanentWidget(self.limit_name)
         self.limit = QDoubleSpinBox(minimum=0, maximum=1000, singleStep=1, decimals=1, suffix=" MB/s", specialValueText=tr("不限制"))
         self.limit.setKeyboardTracking(False)
         self.limit.setToolTip(tr("所有下載加起來的速度上限，0 表示不限制"))
@@ -3319,24 +3382,36 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "split"):
             return
         w = self.width()
+        before = self.widths()              # 要在收起欄位之前記下來，收起的欄位量不到寬度
         self.fit_bar()
         self.show_columns()
+        for x in (self.split.widget(0), self.limit_name, self.limit):
+            x.setVisible(w >= self.TINY)
         if self.narrow != (w < 1000):       # 只在跨過門檻時調整，保留使用者自己拉的寬度
             self.narrow = w < 1000
             self.s_disk.setVisible(not self.narrow)      # 讓位給剩餘時間；空間不足時仍會另外提示
             if self.narrow:
-                self.wide = self.widths()
+                self.wide = {**self.wide, **before}
                 self.set_widths({"side": self.WIDTHS["side"]})
             else:
                 self.set_widths(self.wide)
 
     def fit_bar(self):
-        """工具列放得下就顯示速度圖；真的放不下時先收起速度圖，再不夠就只顯示圖示，按鈕才不會被收起來。"""
-        for style, graph in ((Qt.ToolButtonTextUnderIcon, True), (Qt.ToolButtonTextUnderIcon, False), (Qt.ToolButtonIconOnly, True), (Qt.ToolButtonIconOnly, False)):
+        """工具列放不下時依序：縮窄速度圖、收起「同時下載」、只顯示圖示；速度圖最後才收，按鈕一定留著。"""
+        text, icons = Qt.ToolButtonTextUnderIcon, Qt.ToolButtonIconOnly
+        for style, graph, jobs in ((text, True, True), (text, True, False), (icons, True, True), (icons, True, False), (icons, False, True), (icons, False, False)):
             self.bar.setToolButtonStyle(style); self.a_graph.setVisible(graph)
+            for a in self.a_jobs:
+                a.setVisible(jobs)
             self.graph_fits = graph
+            self.graph.setFixedWidth(SpeedGraph.WIDE)
             self.bar.layout().invalidate()
-            if self.bar.sizeHint().width() <= self.width():
+            over = self.bar.sizeHint().width() - self.width()
+            if graph and 0 < over <= SpeedGraph.WIDE - SpeedGraph.SLIM:
+                self.graph.setFixedWidth(SpeedGraph.WIDE - over)
+                self.bar.layout().invalidate()
+                over = 0
+            if over <= 0:
                 break
 
     # ---------- 欄位 ----------
@@ -3348,7 +3423,16 @@ class MainWindow(QMainWindow):
         self.place_fold()
 
     def squeezed(self):
-        return {4} if self.width() < 960 else set()
+        """視窗太窄時暫時收起的欄位：依序收狀態、到期日、大小，盡量留住檔名、進度、速度和剩餘時間。"""
+        out = set()
+        if self.width() < 960:
+            room = self.width() - (self.WIDTHS["side"] if self.width() >= self.TINY else 0) - 20 - sum(self.column_width(c) for c in COLUMNS if c not in self.hidden)
+            for c in (6, 5, 1, 4):
+                if room >= (100 if c == 4 else 200):     # 使用者把欄位拉得很寬時，才會收到速度
+                    break
+                if c not in self.hidden:
+                    out.add(c); room += self.column_width(c)
+        return out
 
     def hide_columns(self, hidden):
         hidden = set(hidden)
@@ -3476,6 +3560,8 @@ class MainWindow(QMainWindow):
             if not self.settings.contains("columns_merged"):    # 以前存的：沒調整過的欄換成新的預設寬度
                 old = {1: (84,), 2: (136, 116, 108), 3: range(2000), 4: range(2000), 5: (160, 150, 140), 6: (186, 128), "side": range(140, 186)}
                 widths = {k: self.WIDTHS[k] if w in old[k] else w for k, w in widths.items()}
+            if not self.settings.contains("columns_dates") and widths[5] in (80, 92, 96):      # 到期日欄加寬，才放得下日期
+                widths[5] = self.WIDTHS[5]
             if self.narrow:
                 self.wide = widths
             else:
@@ -3487,7 +3573,7 @@ class MainWindow(QMainWindow):
     def save_layout(self):
         now = {**self.WIDTHS, **self.wide, **({} if self.narrow else self.widths())}
         self.settings.setValue("columns", [str(now[k]) for k in (1, 2, 3, 4, 5, 6, "side")])
-        self.settings.setValue("columns_merged", True)
+        self.settings.setValue("columns_merged", True); self.settings.setValue("columns_dates", True)
         self.settings.setValue("messages", [str(x) for x in (self.log_sizes if self.log.isHidden() else self.vsplit.sizes())])
 
     def showEvent(self, e):
@@ -3737,7 +3823,7 @@ class MainWindow(QMainWindow):
 
     def on_second(self):
         self.check_finished()
-        self.graph.push(sum(t.speed for t in self.engine.tasks))
+        self.graph.push(sum(t.speed for t in self.engine.tasks), self.slowed())
         busy = any(t.state == RUN or t.x == "run" for t in self.engine.tasks)
         if time.monotonic() >= self.next_disk:      # 閒置時少查，外接硬碟才能休息
             self.next_disk = time.monotonic() + (2 if busy and self.isVisible() else 30)
@@ -4334,6 +4420,8 @@ class MainWindow(QMainWindow):
             links = self.adder.capture_password(text)
             if links and self.adder.auto:       # 沒有視窗可以確認：同一批都用這個密碼，不對時會再試其他的
                 self.toast.begin(self.toast.text, tr("已把剛複製的文字當成解壓縮密碼。不對的話請按「修改」。"))
+            elif len(links) > 1:
+                QTimer.singleShot(0, lambda: self.ask_password(links, text))
 
     def tell_known(self, d, found, new):
         """在新增視窗說明：哪些連結沒有放進來、為什麼，以及哪些以前下載過。"""
@@ -4408,6 +4496,12 @@ class MainWindow(QMainWindow):
         if rows:
             self.view.scrollTo(self.model.index(rows[0], 0))
         self.view.setFocus()
+
+    def ask_password(self, links, text):
+        if not self.adder or not self.adder.isVisible():
+            return
+        if QMessageBox.question(self.adder, tr("套用密碼"), tr("要把剛複製的文字當成這 {0} 個連結的解壓縮密碼嗎？", len(links))) == QMessageBox.Yes and self.adder.isVisible():
+            self.adder.apply_password(links, text)
 
     # ---------- 關機與結束 ----------
     def save_all(self):
@@ -4626,6 +4720,10 @@ class MainWindow(QMainWindow):
     def quick_limit(self, value):
         self.settings.setValue("limit", value)
         self.apply_speed()
+
+    def slowed(self):
+        """下載現在有沒有放慢：分時段、有人用電腦，或從右下角選單限速一小時。"""
+        return self.quick == "slow" or self.slow_now() or self.busy_now and self.settings.value("busy_slow", False, bool)
 
     def slow_now(self):
         s = self.settings
@@ -5681,6 +5779,7 @@ def migrate(data, settings, stored=registry, state=None):
     早期的選項存在登錄檔，搬到 settings.ini 成功後才刪除登錄檔那一份。
     更早的名稱（OLD_NAMES）只複製不刪除，而且仍是舊預設值的選項改用新的預設。
     """
+    used = (data / "tasks.json").exists()       # 已經用過 BeeGet。刪除 settings.ini 是要恢復預設值，不能搬回更早的選項
     before = stored(NAME)
     if before.allKeys() and not settings.allKeys():
         for key in before.allKeys():
@@ -5695,7 +5794,7 @@ def migrate(data, settings, stored=registry, state=None):
                 if (old / f).exists():
                     shutil.copy2(old / f, data / f)
         before = stored(name)
-        if before.allKeys() and not settings.allKeys():
+        if before.allKeys() and not settings.allKeys() and not used:
             copy_settings(before, settings)
 
 

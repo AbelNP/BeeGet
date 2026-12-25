@@ -198,8 +198,7 @@ def test_fold_all_in_every_category(w):  # noqa: F811
     w.b_fold.click(); assert len(w.model.rows) == 2 and not w.b_fold.isEnabled() and w.b_unfold.isEnabled() and w.b_fold.isVisible() and w.b_unfold.isVisible()
     w.tree.setCurrentItem(w.tree.topLevelItem(2)); assert w.model.state == E.WAIT and len(w.model.rows) == 2       # 「等待中」也一樣
     w.b_unfold.click(); assert len(w.model.rows) == 8
-    w.tree.setCurrentItem(w.tree.topLevelItem(0)); ts[0].state = E.RUN; w.model.refresh(); w.fold_all(True); assert len(w.model.rows) == 5   # 正在下載的先保持展開
-    w.fold_all(True); assert len(w.model.rows) == 2; w.fold_all(False)        # 再按一次才一起收合
+    w.tree.setCurrentItem(w.tree.topLevelItem(0)); ts[0].state = E.RUN; w.model.refresh(); w.fold_all(True); assert len(w.model.rows) == 2 and not w.b_fold.isEnabled(); w.fold_all(False)   # 正在下載的也一次收合
     w.tree.setCurrentItem(w.tree.topLevelItem(1)); assert w.model.rows == [ts[0]]                                # 只看得到一個時不用分組
     w.tree.setCurrentItem(w.tree.topLevelItem(0)); w.model.search("a"); w.refresh(); assert not w.a_fold.isEnabled() and not w.a_unfold.isEnabled() and not w.b_fold.isVisible()
 
@@ -208,7 +207,8 @@ def test_columns(w):  # noqa: F811
     w.resize(1200, 600); w.show(); w.give_widths({1: 150, 5: 200}); w.hide_columns({5, 6}); assert w.view.isColumnHidden(5) and not w.view.isColumnHidden(4)
     w.save_layout(); assert w.settings.value("columns")[4] == "200" and w.settings.value("columns_hidden") == "5,6"
     w.hide_columns(set()); w.hide_columns({5}); w.load_layout(); assert w.hidden == {5} and w.column_width(5) == 200
-    w.resize(900, 600); assert w.view.isColumnHidden(4)
+    w.hide_columns(set()); w.resize(900, 600); assert w.view.isColumnHidden(6) and not w.view.isColumnHidden(4)           # 太窄時先收狀態
+    w.hide_columns({5, 6}); assert not w.view.isColumnHidden(4)
     w.give_widths({4: 150}); w.resize(1200, 600); assert not w.view.isColumnHidden(4) and w.view.columnWidth(4) == 150 and w.view.isColumnHidden(3)      # 視窗窄的時候設定的也有效
     w.reset_columns(); assert not w.hidden and [w.view.columnWidth(c) for c in M.COLUMNS] == [w.WIDTHS[c] for c in M.COLUMNS]
     w.engine.tasks = [task(A)]; w.model.refresh(); w.fit_columns(); assert all(w.view.columnWidth(c) >= 60 for c in M.COLUMNS)
@@ -237,10 +237,13 @@ def test_busy_strip_appears_right_after_options(w, monkeypatch):  # noqa: F811
 
 
 # ---------- 共用密碼與長度 ----------
-def test_one_password_for_every_link(w):  # noqa: F811
+def test_one_password_for_every_link(w, monkeypatch):  # noqa: F811
+    asked, answer = [], [M.QMessageBox.No]
     d = w.open_adder(); d.add_pairs([(A, "")]); assert d.share_row.isHidden()
     d.add_pairs([(B, ""), (C, "")]); assert d.share_row.isVisible()
-    d.expect([A, B, C]); w.settings.setValue("auto", False); w.on_copied("abc"); assert dict(d.pairs()) == {A: "abc", B: "abc", C: "abc"} and d.shared.isChecked() and d.one_pw.text() == "abc"
+    d.expect([A, B, C]); w.settings.setValue("auto", False); monkeypatch.setattr(M.QMessageBox, "question", lambda *a: asked.append(a[2]) or answer[0])
+    w.on_copied("abc"); QApplication.processEvents(); assert len(asked) == 1 and "3 個連結" in asked[0] and not any(p for _, p in d.pairs())    # 選「否」就不填
+    answer[0] = M.QMessageBox.Yes; d.expect([A, B, C]); w.on_copied("abc"); QApplication.processEvents(); assert dict(d.pairs()) == {A: "abc", B: "abc", C: "abc"} and d.shared.isChecked() and d.one_pw.text() == "abc"
     d.one_pw.setText("new"); d.share(); assert {p for _, p in d.pairs()} == {"new"}
     new = "https://transfer.it/t/" + "D" * 12; d.add_pairs([(new, "")]); assert dict(d.pairs())[new] == "new"     # 後來加入的也一起填
     d.table.item(0, 1).setText("other"); assert not d.shared.isChecked() and dict(d.pairs())[B] == "new"          # 改了其中一個就分開
@@ -335,3 +338,16 @@ def test_screen_says_what_each_tool_can_do(w, tools, monkeypatch):  # noqa: F811
     ("ERROR: Something new : secret.txt", "a.7z", "broken", "代碼 2：ERROR: Something new"), ("", "a.7z", "broken", "直接開啟")])
 def test_failures_say_what_to_do(text, name, kind, words):
     e = X._explain(X.SEVEN, 2, text, name); assert e.kind == kind and words in str(e) and "secret" not in str(e)
+
+
+def test_narrow_windows_keep_speed_longest(w):  # noqa: F811
+    def hidden():
+        return [c for c in (4, 5, 6) if w.view.isColumnHidden(c)]
+    w.resize(1100, 600); w.show(); assert hidden() == []
+    w.give_widths({6: 190}); w.resize(900, 600); assert hidden() == [6]
+    w.give_widths({1: 200, 2: 200}); w.resize(870, 600); assert hidden() == [5, 6] and w.view.isColumnHidden(1)
+    w.reset_columns(); w.resize(*w.SMALLEST); QApplication.processEvents()
+    assert (w.width(), w.height()) == w.SMALLEST and hidden() == [5, 6] and w.view.isColumnHidden(1) and not w.view.isColumnHidden(2)
+    assert not w.tree.isVisible() and w.view.columnWidth(0) >= 150 and not w.view.horizontalScrollBar().maximum()
+    side = w.wide["side"]; w.save_layout(); assert w.settings.value("columns")[6] == str(side) != "0"      # 收起的分類不會記成寬度 0
+    w.give_widths({6: 190}); w.resize(1100, 600); assert hidden() == [] and w.view.columnWidth(6) == 190

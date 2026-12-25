@@ -24,6 +24,10 @@ EN = {
     "今天 {0:%H:%M}": "Today {0:%H:%M}", "明天 {0:%H:%M}": "Tomorrow {0:%H:%M}",
     # ---- 清單
     "檔案名稱": "File name", "大小": "Size", "進度": "Progress", "速度": "Speed", "速度，剩餘": "Speed, left", "{0}/s，{1}": "{0}/s, {1}", "到期日": "Expires", "狀態": "Status",
+    "套用密碼": "Apply password", "要把剛複製的文字當成這 {0} 個連結的解壓縮密碼嗎？": "Use the text you just copied as the archive password for these {0} links?",
+    "{0:%m-%d}（{1}）": "{0:%m-%d} ({1})", "最高 {0}/s": "Peak {0}/s", "沒有下載": "Idle", "目前的總速度。曲線和最高速度是最近一分鐘的": "Total speed now. The curve and the peak cover the last minute",
+    "橘色表示現在有放慢下載": "Amber means downloads are slowed right now",
+    "{0:%m-%d} 上傳": "Up {0:%m-%d}",
     "未知（{0:%m-%d} 上傳）": "Unknown (up {0:%m-%d})", "未知": "Unknown", "已過期": "expired", "不到 1 天": "<1 day",
     "剩 {0} 天": "{0} days", "{0:%Y-%m-%d}（{1}）": "{0:%Y-%m-%d} ({1})",
     "{0} － transfer.it 下載工具": "{0} - transfer.it downloader", "{0}（{1} 個檔案）": "{0} ({1} files)",
@@ -551,7 +555,6 @@ EN = {
     "已開始重新下載 {0} 個檔案": "Downloading {0} files again",
     "全部收合": "Collapse all",
     "全部展開": "Expand all",
-    "正在下載的先保持展開，再按一次才會收合": "Groups that are downloading stay open. Press again to collapse them too",
     "依內容自動調整": "Fit to content",
     "設定欄寬…": "Column widths…",
     "設定欄寬": "Column widths",

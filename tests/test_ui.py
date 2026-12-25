@@ -456,10 +456,9 @@ def test_toolbar_buttons(tmp_path, old):
     if old:
         s.setValue("geometry", b"x")
     w = M.MainWindow(E.Engine(), s)
-    extra = [w.a_up, w.a_down, w.a_stats]
     assert w.a_quit in w.bar.actions() and w.a_open not in w.bar.actions() and w.a_off not in w.bar.actions()
     names = lambda w: [a.text() for a in w.bar.actions() if a.text()]
-    assert all((a in w.bar.actions()) is old for a in extra)
+    assert (w.a_stats in w.bar.actions()) is old and not {w.a_up, w.a_down} & set(w.bar.actions()) and w.a_up in w.actions()     # 上移、下移預設不顯示
     w.extras["stats"][0].trigger()
     assert (w.a_stats in w.bar.actions()) is not old and w.a_stats in w.actions()       # 隱藏後快速鍵仍可用
     acts = w.bar.actions()
@@ -468,7 +467,7 @@ def test_toolbar_buttons(tmp_path, old):
     v = M.MainWindow(E.Engine(), s); v.timer.stop()
     assert names(v) == names(w)
     if old:
-        assert names(v) == ["新增", "開始", "暫停", "上移", "下移", "移除", "選項", "結束"]
+        assert names(v) == ["新增", "開始", "暫停", "移除", "選項", "結束"]
     else:
         assert names(v) == ["新增", "開始", "暫停", "移除", "統計", "選項", "結束"]
     v.a_off.setChecked(True)
@@ -558,7 +557,7 @@ def test_sizes_can_be_reset(window):
     d.resize(600, 480); d.pw_width = 100; d.hide(); window.resize(900, 500)
     window.default_sizes()
     assert d.width() == 680 and d.pw_width == 200 and not window.settings.contains("add_size")
-    assert window.width() == max(860, min(1080, window.screen().availableGeometry().width()))
+    assert window.width() == max(440, min(1080, window.screen().availableGeometry().width()))
 
 
 def test_text_never_overlaps_when_small(window):
@@ -786,3 +785,40 @@ def test_odd_extraction_state_does_not_stop_the_app(window):
     for t in window.engine.tasks:
         t.state, t.x = E.DONE, "parts"              # 不是壓縮檔，卻標示等分割檔
     window.on_second()
+
+
+def test_deleting_settings_really_resets_them(tmp_path):
+    """已經用過的人刪除 settings.ini，不會把舊名稱的選項搬回來；第一次使用才會沿用。"""
+    def stored(name):
+        s = QSettings(str(tmp_path / f"{name}.reg"), QSettings.IniFormat)
+        if name == M.OLD_NAMES[0]:
+            s.setValue("jobs", 7)
+        return s
+    for used in (False, True):
+        data = tmp_path / str(used); data.mkdir()
+        if used:
+            (data / "tasks.json").write_text("[]")
+        s = M.open_settings(data); M.migrate(data, s, stored)
+        assert s.contains("jobs") is not used
+
+
+def test_speed_graph_outlives_the_jobs_box(window):
+    window.show()
+    for width in range(1160, 439, -20):
+        window.resize(width, 480); M.QApplication.processEvents()
+        assert window.graph.isVisible() and window.graph.x() + window.graph.width() <= window.bar.width() and window.graph.width() >= 120
+    assert not window.jobs.isVisible()
+    window.resize(1160, 640); M.QApplication.processEvents(); assert window.jobs.isVisible() and window.graph.width() == 190
+
+
+def test_speed_graph_words(window):
+    g = window.graph; g.points.extend([0.0] * 60)
+    assert g.words() == ("0", "MB/s", "沒有下載")
+    for v in (52, 32):
+        g.push(v * 1024**2)
+    assert g.words() == ("32", "MB/s", "最高 52 MB/s") and not g.slow
+    g.push(300 * 1024); assert g.words()[:2] == ("300", "KB/s")
+    g.push(1.5 * 1024**3, True); assert g.words()[:2] == ("1.50", "GB/s") and "橘色" in g.toolTip()
+    window.settings.setValue("busy_slow", True); window.busy_now = True; assert window.slowed()
+    window.settings.setValue("busy_slow", False); assert not window.slowed()
+    window.quick = "slow"; assert window.slowed(); window.quick = ""
