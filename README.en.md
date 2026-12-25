@@ -10,12 +10,14 @@ A Windows download manager for [transfer.it](https://transfer.it). Copy a link t
 
 ## Features
 
-- **Download queue**: 1 to 20 files at a time; the next one starts when one finishes. Drag files to change the order
-- **Grouped by link**: files from the same link are shown together with their combined progress
+- **Download queue**: 1 to 20 files at a time; the next one starts when one finishes. Drag files to change the order, or click a column heading to sort
+- **Grouped by link**: files from the same link are shown together with their combined progress; collapse or expand them all in one click
 - **Clipboard detection**: copying a transfer.it link opens the add window, and the next text you copy is filled in as the archive password. Nothing downloads until you confirm
+- **One password for many links**: copy several links at once, then copy or type the password a single time
+- **Download again**: right-click a damaged or deleted file to fetch it again; the old file is replaced only after the new one is verified
 - **Resume and verify**: downloads wait when the network drops and continue when it is back, even after a restart, and every file is checked for integrity
 - **Expiry order**: files that expire first download first; those due within 3 days are shown in red, with a reminder
-- **Automatic extraction**: uses 7-Zip or WinRAR, handles passwords and split archives, and can delete the archive afterwards. You can limit CPU use and rest the drive between archives
+- **Automatic extraction**: uses 7-Zip or WinRAR (and switches to 7-Zip when the chosen program cannot open a file), handles passwords and split archives, and can delete the archive afterwards. You can limit CPU use and rest the drive between archives
 - **Disk space checks**: estimates the space needed, including extraction, before downloading, and always keeps an amount you choose free. Waits when space runs low and continues once you free some up
 - **Scheduling**: start at a set time, download only within daily hours, slow down during the day, start with Windows, and shut down, sleep or hibernate when everything is done
 - **Link check**: find expired or deleted links before a scheduled download runs. Scheduled files are checked regularly on their own
@@ -23,11 +25,12 @@ A Windows download manager for [transfer.it](https://transfer.it). Copy a link t
 - **Dark mode, English and Traditional Chinese**: follows Windows by default
 - **Helpful warnings**: shows when downloads should finish, and warns you before using mobile data or saving large files to a FAT32 disk
 - **Pause for 1 hour**: pause or slow down from the notification area; downloads return to normal by themselves
-- **Hands-off**: download copied links without asking, slow down while you use the computer, find archive passwords in the sender's message, install 7-Zip in one click
+- **Hands-off**: download copied links without asking, slow down while you use the computer with a visible countdown, find archive passwords in the sender's message, install 7-Zip in one click
 - **Remember what files are for**: write a purpose when you add a download; the sender's message and archive contents are kept too, and all of it is searchable
 - **Manage the list**: search, move to the top, import and export links, and delete files along with their entries
 - **Download history**: search files you downloaded before, and export them as CSV
 - **Stats**: totals for today, this month and all time, average and top speed, and charts for 7 days, 30 days or 12 months
+- **Sounds**: when downloads finish or fail, with sounds you can choose
 - **More**: speed limit, file selection, duplicate handling, and minimize to tray
 
 | Add downloads | Choose files |

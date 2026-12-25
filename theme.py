@@ -66,6 +66,7 @@ QPushButton#span { padding: 4px 14px; margin-left: 6px; color: @soft; }
 QPushButton#span:checked { background: @select; color: @text; border-color: @blue; }
 QWidget#toast { background: @card; border: 2px solid @blue; }
 QLabel#notice { background: @group; color: @text; border: 1px solid @line; border-radius: 6px; padding: 8px 10px; }
+QPushButton#fold { border: none; background: transparent; padding: 0 6px; color: @blue; } QPushButton#fold:hover { background: @hover; border-radius: 4px; } QPushButton#fold:disabled { color: @off; }
 QPushButton#link { border: 1px solid transparent; background: transparent; padding: 6px 8px; } QPushButton#link:hover { background: @hover; } QPushButton#link:focus { border-color: @blue; }
 QPushButton#strip { border: 1px solid @line; border-radius: 0; background: @card; color: @soft; text-align: left; padding: 5px 10px; } QPushButton#strip:hover { background: @hover; }
 QTabWidget::pane { border: 1px solid @line; background: @card; top: -1px; }
@@ -73,6 +74,9 @@ QTabBar::tab { padding: 8px 16px; border: 1px solid transparent; color: @soft; }
 QTabBar::tab:selected { background: @card; border-color: @line; border-bottom-color: @card; color: @blue; }
 QLabel#section { color: @text; font-weight: bold; padding-top: 4px; }
 QFrame#reading { background: @card; border: 1px solid @blue; border-radius: 6px; }
+QFrame#group { background: @back; border: 1px solid @line; border-radius: 6px; } QFrame#rule { background: @line; border: none; }
+QFrame#busy { background: @card; border: 1px solid @line; border-radius: 6px; } QFrame#busy QLabel#left { font-weight: 600; }
+QComboBox#busy { min-height: 0; padding: 0 6px; }
 QProgressBar#reading { background: @hover; border: none; border-radius: 4px; min-height: 8px; max-height: 8px; }
 QProgressBar#reading::chunk { background: @blue; border-radius: 4px; }
 QLabel#emptyTitle { font-size: 20px; color: @text; } QLabel#hint { color: @gray; } QLabel#number { font-size: 16px; font-weight: bold; color: @text; }

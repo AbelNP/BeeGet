@@ -147,8 +147,54 @@ def find_tool():
     return next(iter(find_tools()), "")
 
 
-def supports(kind, name):
-    return kind in (SEVEN, WINRAR) or ".rar" in name.lower() or bool(OLD_RAR.match(name))
+def is_rar(name):
+    return ".rar" in name.lower() or bool(OLD_RAR.match(name))
+
+
+def _fit(path, kind, name):
+    """用 (path, kind) 解 name 時實際要執行的程式 (路徑, 種類)；不能解時是 None。"""
+    if kind == SEVEN:                           # 7za 是精簡版，不支援 rar
+        return None if is_rar(name) and Path(path).stem.lower() == "7za" else (path, kind)
+    if kind == RAR:
+        return (path, kind) if is_rar(name) else None
+    if is_rar(name):                            # WinRAR 視窗版不能列出內容，用同資料夾的命令列版，才有進度和內容檢查
+        console = next((p for n in ("UnRAR.exe", "Rar.exe") if (p := Path(path).with_name(n)).is_file()), None)
+        return (str(console), RAR) if console else None
+    return (path, kind) if name.lower().endswith(".zip") else None
+
+
+def choose(tool, name):
+    """挑選解 name 的程式，回傳 (路徑, 種類)。優先用使用者選的 tool；它不能解、版本太舊或已經移除時，改用這台電腦上其他能用的。"""
+    own = resolve_tool(tool)
+    others = [r for p in find_tools() if (r := resolve_tool(p)) and r != own]
+    for path, kind in ([own] if own else []) + others:
+        if (use := _fit(path, kind, name)) and not too_old(path, kind):
+            return use
+    if not own:
+        raise ExtractError("tool", tr("找不到解壓縮程式。請安裝 7-Zip（{0}），再到「選項」設定", DOWNLOAD_7ZIP))
+    if old := too_old(*own):
+        raise ExtractError("tool", tr("WinRAR {0} 有已被利用的安全漏洞，請更新到 7.13 以上，或改用 7-Zip", old))
+    if own[1] == RAR:
+        raise ExtractError("tool", tr("UnRAR 只能解 rar。請在「選項」改選 WinRAR.exe 或 7-Zip"))
+    if own[1] == SEVEN:
+        raise ExtractError("tool", tr("7za.exe 是精簡版，不能解 rar。請安裝完整的 7-Zip（{0}）", DOWNLOAD_7ZIP))
+    raise ExtractError("tool", tr("WinRAR 無法先列出這個檔案的內容，為了安全沒有解壓縮。請安裝 7-Zip（{0}）", DOWNLOAD_7ZIP))
+
+
+def plan(tool):
+    """選擇 tool 時，三種格式各由哪個程式解：{格式: (路徑, 種類)}，不能解的是 None。"""
+    out = {}
+    for kind in ("zip", "7z", "rar"):
+        try:
+            out[kind] = choose(tool, "a." + kind)
+        except ExtractError:
+            out[kind] = None
+    return out
+
+
+def format_of(name):
+    """檔名對應 plan 的哪一種格式。.zip.001 這種分割檔和 7z 一樣，WinRAR 無法先檢查。"""
+    return "rar" if is_rar(name) else "zip" if name.lower().endswith(".zip") or OLD_ZIP.match(name) else "7z"
 
 
 def threads(level):
@@ -261,17 +307,37 @@ def _bad_password(kind, code, text):
     return code != 0 and "wrong password" in text.lower()
 
 
-def _explain(kind, code, text):
+NUMBERED = re.compile(r"\.(\d{3}|z\d\d|r\d\d|part\d+\.(rar|exe))$", re.I)       # 看檔名就知道是分割檔的
+
+
+def _explain(kind, code, text, name):
+    """把解壓縮程式的錯誤換成看得懂的原因和做法。name 是壓縮檔的檔名。"""
     low = text.lower()
-    if "missing volume" in low or "unexpected end of archive" in low or "unavailable start" in low:
+    has = lambda *words: any(w in low for w in words)
+    broken = lambda text: ExtractError("broken", text)
+    if has("missing volume", "cannot find volume"):
         return ExtractError("missing", tr("缺少分割檔，等其他分割檔下載完再解"))
-    if "not enough space" in low or "no space" in low or (kind != SEVEN and code == 5):
+    if has("unexpected end of archive", "unavailable start"):
+        if NUMBERED.search(name):
+            return ExtractError("missing", tr("缺少分割檔，等其他分割檔下載完再解"))
+        return broken(tr("壓縮檔不完整，後面缺少一段。可能是寄件人上傳的檔案有問題，請他重新上傳"))
+    if has("not enough space", "no space") or (kind != SEVEN and code == 5):
         return ExtractError("space", tr("解壓縮時磁碟空間不足"))
-    if "cannot open the file as" in low or "is not archive" in low:
-        return ExtractError("broken", tr("檔案不是有效的壓縮檔"))
-    if "dangerous link" in low:
-        return ExtractError("broken", tr("壓縮檔包含不安全的連結，已停止解壓縮"))
-    return ExtractError("broken", tr("解壓縮失敗，檔案可能損壞（代碼 {0}）", code))
+    if has("dangerous link"):
+        return broken(tr("壓縮檔包含不安全的連結，已停止解壓縮"))
+    if has("unsupported method", "unsupported compression", "unknown method"):
+        return broken(tr("{0} 不支援這個壓縮檔的壓縮方式。請把 {0} 更新到最新版再重試", "UnRAR / WinRAR" if kind == RAR else kind))
+    if code == 8 or has("not enough memory", "can't allocate", "cannot allocate", "can not allocate"):
+        return broken(tr("記憶體不足，無法解壓縮。請關閉其他程式後再重試"))
+    if has("being used by another process", "access is denied"):
+        return broken(tr("檔案正被其他程式使用，或沒有權限讀寫。請關閉使用它的程式後再重試"))
+    if has("data error", "crc failed", "crc error", "checksum error", "headers error", "header is corrupt", "is corrupt"):
+        return broken(tr("壓縮檔的內容損壞。請先重新下載；還是一樣的話，是寄件人上傳的檔案有問題，請他重新上傳"))
+    if has("cannot open the file as", "is not archive"):
+        return broken(tr("檔案不是有效的壓縮檔，或已經損壞。請寄件人確認檔案"))
+    # 沒見過的情況：附上解壓縮程式的原文（冒號後面是檔名，不附）
+    said = next((x.split(" : ")[0].strip() for x in text.splitlines() if re.match(r"\s*(error|fatal|warning)\w*:?\s*\S", x, re.I) and "errors:" not in x.lower()), "")
+    return broken(tr("解壓縮失敗（代碼 {0}：{1}）", code, said[:80]) if said else tr("解壓縮失敗（代碼 {0}），沒有說明原因。請用 {1} 直接開啟這個檔案看看", code, kind))
 
 
 RESERVED = re.compile(r"^(con|prn|aux|nul|conin\$|conout\$|com[\d¹²³]|lpt[\d¹²³])(\..*)?$", re.I)
@@ -328,13 +394,13 @@ def _inspect(tool, kind, first, pw, stop):
         if _bad_password(kind, code, text):
             return None
         if code not in (0, 1, 10):
-            raise _explain(kind, code, text)
+            raise _explain(kind, code, text, Path(first).name)
         return [x for x in text.splitlines() if x.strip()], None, None
     code, text = _run([tool, "l", "-slt", "-sccUTF-8", "-p" + pw, "--", first], stop)
     if _bad_password(kind, code, text):
         return None
     if code != 0:
-        raise _explain(kind, code, text)
+        raise _explain(kind, code, text, Path(first).name)
     body = re.split(r"^-{5,}\s*$", text, maxsplit=1, flags=re.M)[-1]
     names = re.findall(r"^Path = (.*?)\r?$", body, re.M)
     size = sum(int(x) for x in re.findall(r"^Size = (\d+)", body, re.M))
@@ -571,24 +637,19 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
     reserve：磁碟要保留多少位元組不使用
     level：解壓縮強度 quiet（安靜）／normal（一般）／full（全速）
     flat：直接解到 dest_parent，不另外建立同名資料夾；clash 改為逐一套用在同名的檔案和資料夾
-    info：傳入 guard（目的地裡屬於其他任務的名稱，小寫，不能覆蓋）；解完後寫入 own（結果沒有併入原有的資料夾）和 files（見 files_in）
+    info：傳入 guard（目的地裡屬於其他任務的名稱，小寫，不能覆蓋）；解完後寫入 own（結果沒有併入原有的資料夾）、files（見 files_in）
+          和 instead（改用了哪一種程式，沒有改就沒有）
     """
-    resolved = resolve_tool(tool)
-    if not resolved:
-        raise ExtractError("tool", tr("找不到解壓縮程式。請安裝 7-Zip（{0}），再到「選項」設定", DOWNLOAD_7ZIP))
-    tool, kind = resolved
     first = Path(volumes[0])
-    if not supports(kind, first.name):
-        raise ExtractError("tool", tr("UnRAR 只能解 rar。請在「選項」改選 WinRAR.exe 或 7-Zip"))
-    if old := too_old(tool, kind):
-        raise ExtractError("tool", tr("WinRAR {0} 有已被利用的安全漏洞，請更新到 7.13 以上，或改用 7-Zip", old))
-    if kind == WINRAR and ".rar" in first.name.lower():     # rar 優先用同資料夾的命令列版，才有進度和內容檢查
-        console = next((p for n in ("UnRAR.exe", "Rar.exe") if (p := Path(tool).with_name(n)).is_file()), None)
-        if console:
-            tool, kind = str(console), RAR
+    mine = resolve_tool(tool)
+    tool, kind = choose(tool, first.name)
+    if kind == WINRAR and _inspect(tool, kind, _arg(first), "", stop)[0] is None:     # 這個 zip 讀不出清單，交給 7-Zip
+        tool, kind = next((r for p in find_tools() if (r := resolve_tool(p)) and r[1] == SEVEN), (tool, kind))
     dest_parent = Path(dest_parent)
     dest = dest_parent / stem_of(first.name)
     info = {} if info is None else info
+    if not mine or Path(tool).parent != Path(mine[0]).parent:
+        info["instead"] = kind                  # 沒有用使用者選的那個程式
     guard = info.get("guard", set())
     if clash == "overwrite" and not flat and dest.name.lower() in guard:
         clash = "rename"                        # 那個資料夾裡有其他任務的檔案
@@ -599,11 +660,6 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
             dest = _new_name(dest_parent, stem_of(first.name))
         elif not _is_dir(long_path(dest)):
             raise ExtractError("exists", tr("目的地已有同名檔案，未解壓縮：{0}", dest.name))
-    if kind == WINRAR and not first.name.lower().endswith(".zip"):  # 視窗版不能列出內容，無法先檢查；有 7-Zip 就改用
-        seven = next((p for p in find_tools() if resolve_tool(p)[1] == SEVEN), None)
-        if not seven:
-            raise ExtractError("tool", tr("WinRAR 無法先列出這個檔案的內容，為了安全沒有解壓縮。請安裝 7-Zip（{0}）", DOWNLOAD_7ZIP))
-        tool, kind = seven, SEVEN
     os.makedirs(long_path(dest_parent), exist_ok=True)
     tag = uuid.uuid4().hex[:8]
     stage, links = dest_parent / f".解壓縮中-{tag}", first.parent / f".分割檔-{tag}"
@@ -652,7 +708,7 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
                 crc = code == 3
                 continue
             if code != 0:                       # 包含警告：不確定完整就不算成功
-                raise _explain(kind, code, text)
+                raise _explain(kind, code, text, first.name)
             _check_tree(long_path(stage))
             top = list(os.scandir(long_path(stage)))
             if not top:

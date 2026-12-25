@@ -45,8 +45,8 @@ def test_every_column(window):
     m.grouped = False; m.refresh()
     cell = lambda r: [m.data(m.index(r, c)) for c in range(7)]
     a, b = window.engine.tasks
-    assert cell(0) == ["【客戶】a.zip", M.human(2048), "", M.human(1024) + "/s", M.clock(1), M.expiry_text(a), a.status]
-    assert cell(1) == [b.name, "", "", "", M.clock(b.eta), M.expiry_text(b), b.status] and b.status and M.expiry_text(b)
+    assert cell(0) == ["【客戶】a.zip", M.human(2048), "", "", M.human(1024) + "/s，0:01", M.expiry_text(a), a.status]
+    assert cell(1) == [b.name, "", "", "", "", M.expiry_text(b), b.status] and b.status and M.expiry_text(b)
 
 
 def test_only_wanted_column_is_computed(window, monkeypatch):
@@ -184,17 +184,18 @@ def test_status_text_is_readable():
 def test_expiry_is_short_but_never_ambiguous(window):
     now = time.time()
     soon, far, gone = (task("a", expiry=now + d * 86400 + 60) for d in (9, 400, -400))
-    for t, year in ((soon, False), (far, True), (gone, False)):
-        date = time.strftime("%Y-%m-%d", time.localtime(t.expiry))
-        assert (date[:5] in M.expiry_text(t)) is year and date[5:] in M.expiry_text(t) and M.expiry_text(t, True).startswith(date + "（")
-    assert "剩 9 天" in M.expiry_text(soon) and "已過期" in M.expiry_text(gone)
+    for t in (soon, far, gone):                                 # 清單上只寫還剩幾天，提示才有日期
+        assert M.expiry_text(t, True).startswith(time.strftime("%Y-%m-%d", time.localtime(t.expiry)) + "（")
+    assert [M.expiry_text(t) for t in (soon, far, gone)] == ["剩 9 天", "剩 400 天", "已過期"]
+    up = task("u", uploaded=now); assert M.expiry_text(up) == "未知" and "上傳" in M.expiry_text(up, True)
+    assert [M.brief(x) for x in (None, 7, 224, 3723, 40000)] == ["", "0:07", "3:44", "1:02:03", "11:06:40"]
     window.engine.tasks = [far, task("b")]; m = window.model; m.grouped = False; m.refresh()
     tips = [m.data(m.index(r, 5), Qt.ToolTipRole) for r in (0, 1)]
-    assert "剩 400 天" in tips[0] and tips[1] == "按兩下可修改到期日"
+    assert "剩 400 天" in tips[0] and tips[1] == "未知\n按兩下可修改到期日"
 
 
 def widths(w):
-    return [w.view.columnWidth(c) for c in range(1, 7)]
+    return [w.view.columnWidth(c) for c in M.COLUMNS]
 
 
 def test_file_names_get_the_most_room(window):
@@ -204,16 +205,16 @@ def test_file_names_get_the_most_room(window):
     window.resize(860, 640); QApplication.processEvents()
     assert window.view.columnWidth(0) >= 150
     window.resize(1080, 640); QApplication.processEvents()
-    assert widths(window) == [window.WIDTHS[c] for c in range(1, 7)]
+    assert widths(window) == [window.WIDTHS[c] for c in M.COLUMNS]
 
 
 def test_old_widths_move_to_new_defaults(window):
     window.engine.tasks = [task("a.zip")]; window.engine.changed.emit()
     window.resize(1080, 640); window.show(); QApplication.processEvents()
-    s, new = window.settings, [window.WIDTHS[c] for c in range(1, 7)]
-    s.remove("columns_new"); s.setValue("columns", ["84", "136", "200", "86", "160", "186", "177"])
+    s, new = window.settings, [window.WIDTHS[c] for c in M.COLUMNS]
+    s.remove("columns_merged"); s.setValue("columns", ["84", "200", "78", "74", "140", "186", "150"])
     window.load_layout(); QApplication.processEvents()
-    assert widths(window) == [*new[:2], 200, *new[3:]]          # 自己調過的速度欄保留
+    assert widths(window) == [new[0], 200, *new[2:]]            # 自己調過的進度欄保留
     window.view.setColumnWidth(1, 84); side = window.split.sizes()[0]
     for _ in range(5):                                          # 換過之後，設成舊的數字也要記得；反覆開關不會越變越窄
         window.save_layout(); window.load_layout(); QApplication.processEvents()

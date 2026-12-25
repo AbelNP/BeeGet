@@ -60,14 +60,14 @@ Delete the `.venv` folder and run `run.bat` again.
 ### The "Add downloads" window does not open when I copy a link
 
 1. The link must start with `https://transfer.it/t/`.
-2. In "Options", check that link detection is on.
+2. In "Options", check that "Detect transfer.it links" is selected.
 3. If the link is already in the list, BeeGet tells you so instead of opening the window.
-4. If "Download copied links without asking" is on, you get a countdown in the middle of the screen instead of the window.
+4. If "Download right away without asking" is on, you get a countdown in the middle of the screen instead of the window.
 5. You can also press Ctrl+V in the main window or drag the link into it.
 
 ### There is no countdown, and the "Add downloads" window opens instead
 
-The countdown is off by default. The quickest way to turn it on is to select "From now on, download right away without this window" in the "Add downloads" window and click "Add to queue". Or, on the first page of "Options", select "Download copied links without asking" and click "OK". A sample appears in the middle of the screen right away.
+The countdown is off by default. The quickest way to turn it on is to select "From now on, download right away without this window" in the "Add downloads" window and click "Add to queue". Or, on the first page of "Options", select "Download right away without asking" and click "OK". A sample appears in the middle of the screen right away.
 
 When it is on, the window still opens in these cases, and it tells you why:
 
@@ -78,7 +78,7 @@ While the "Add downloads" window is open, new links go straight into it without 
 
 ### I don't want the countdown
 
-Click "Always ask me first" during the countdown, or clear "Download copied links without asking" in "Options".
+Click "Always ask me first" during the countdown, or clear "Download right away without asking" in "Options".
 
 ### The countdown is too fast
 
@@ -129,10 +129,14 @@ This is a limit of the site, not a fault. The bottom of the window shows when do
 
 Too many requests were made in a short time. BeeGet waits as long as the site asks, then continues. If it happens often, lower "At once".
 
+### A new file is not at the top
+
+By default the earliest expiry comes first. Look at the arrow in the headings: with the arrow on "Size" or "File name", the list follows that order. Click "Expires" to go back. Files without an expiry date are placed by upload time.
+
 ### Downloads are slow
 
 1. Check that "Speed limit" at the bottom right is "Unlimited".
-2. Check whether the bottom of the window mentions slower hours or "Computer in use". Change them in "Options → Advanced → Schedule and speed".
+2. Check whether the bottom of the window mentions slower hours, or the strip above the list says "Downloads slowed". Change them in "Options → Advanced → Schedule and speed".
 3. Download the same file in your browser. If that is just as slow, the network or the site is the limit.
 4. Set "At once" to between 1 and 3. More is not always faster.
 
@@ -178,8 +182,8 @@ This is normal. Files from the internet are marked so that you can check the sou
 
 1. In "Options", check that "Extract archives after downloading" is selected.
 2. Check that the line under "Program" says "Ready". If not, click "Install 7-Zip", or install [7-Zip](https://www.7-zip.org/) yourself and click "Find".
-3. Check whether the bottom of the window says "extraction paused". You turned this on in Options; it continues 5 minutes after you leave the computer.
-4. If "Extract" is set to "Only those with a password filled in", other archives are left alone.
+3. Check whether the strip above the list says "extraction paused". You turned this on in Options; it continues some time after you leave the computer. The time can be chosen on the right of that strip.
+4. If "Extract automatically" is set to "Only those with a password filled in", other archives are left alone.
 5. Right-click the file and choose "Extract now".
 
 ### "Wrong password" after downloading
@@ -194,14 +198,42 @@ If the parts come from different links, BeeGet asks before combining them. If yo
 
 ### "Install 7-Zip" is missing or fails
 
-- The button only appears when no extraction program is found, or when WinRAR is too old.
+- The button only appears when no extraction program is found, when WinRAR is too old, or when some format cannot be extracted.
 - It needs winget, which is part of Windows. Without it, download 7-Zip from the [official site](https://www.7-zip.org/).
 - Windows may ask for permission. Click "Yes". Work computers may not allow it, so ask your administrator.
 
-### "Extraction failed. The file may be damaged"
+### "N files cannot be extracted without 7-Zip"
 
-1. Update 7-Zip and try again.
-2. Open the archive in 7-Zip directly. If that fails too, ask the sender to check the original and upload it again.
+The program chosen in Options cannot open this format, and 7-Zip is not on the PC. Press "Set up", then "Install 7-Zip". Archives that were skipped are extracted afterwards.
+
+| Chosen program | zip | 7z | rar |
+|---|---|---|---|
+| 7-Zip (recommended) | yes | yes | yes |
+| 7-Zip reduced version `7za.exe` | yes | yes | uses the full 7-Zip or WinRAR |
+| WinRAR | yes | uses 7-Zip | yes |
+| UnRAR | uses 7-Zip | uses 7-Zip | yes |
+
+### WinRAR shows no extraction progress
+
+WinRAR does not report progress for zip files, so BeeGet only shows "Extracting". To see a percentage, choose 7-Zip in "Options → Advanced → Extraction".
+
+### Extracted file names are garbled
+
+The zip was made on Windows in another language and does not say which encoding it uses, so the program has to guess. Extract it with the other program, or ask the sender for a 7z file.
+
+### Extraction failed
+
+Select the file. "Details" at the bottom gives the reason:
+
+| Reason shown | What to do |
+|---|---|
+| The compression method is not supported | Update 7-Zip, then press "Retry" |
+| The archive is incomplete or damaged | Download it again. If it still fails, ask the sender to upload it again |
+| Not a valid archive | Ask the sender to check the file |
+| Not enough memory, or in use by another program | Close other programs, then press "Retry" |
+| A code with a message | Open the file in 7-Zip directly and see whether it fails too |
+
+BeeGet verifies every download against the site. If a fresh download still fails, the uploaded file is usually the problem. Right-click the file and choose "Download again…". For split archives, one part can be downloaded on its own.
 
 ### "Resting until…"
 
@@ -212,10 +244,14 @@ This is the break you set in Options, not a freeze. Click "Skip" to continue now
 In "Options → Advanced → Extraction":
 
 - Set "Extraction load" to "Quiet".
-- Set "Between archives" to rest for 3 minutes.
+- Set "After each archive" to rest for 3 minutes.
 
 
 ## 5. Disk space
+
+### Not enough space when downloading again
+
+The old file stays until the new one has been verified, so space for both is needed. Free up space, or delete the old file yourself first.
 
 ### Not enough space, although the disk is not full
 
@@ -236,7 +272,7 @@ What you can do:
 
 1. BeeGet must be running. It can stay in the notification area.
 2. The computer must not be off or asleep. Closing a laptop lid usually puts it to sleep.
-3. Turn on "Start BeeGet when I sign in to Windows" in "Options".
+3. Turn on "Start BeeGet" under "When Windows starts" in "Options".
 
 ### BeeGet does not start with Windows
 
@@ -275,6 +311,16 @@ Only the same Windows account on the original computer can read them. Enter them
 ### I want the default settings back
 
 Exit BeeGet and delete `settings.ini`. The download list is not affected.
+
+### A blue bar stays above the list
+
+This is the countdown for "While I use the PC". It means slower downloads or paused extraction is turned on. Things go back to normal after you have been away for the time chosen on the right of the bar. To turn it off, clear the boxes in "Options → Advanced → Schedule and speed".
+
+### No sound is played
+
+1. In "Options → Advanced → Notifications", check that the event is not set to "None", then press "Play". By default only finishing everything and failures play a sound.
+2. By default nothing plays while a video or game is in full screen.
+3. If "Play" is silent too, check that BeeGet is not muted in the Windows volume mixer.
 
 ### Buttons are missing from the toolbar
 

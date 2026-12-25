@@ -316,6 +316,9 @@ class Task:
     memo: str = ""                   # 使用者寫的用途
     message: str = ""                # 寄件人的留言
     x_tried: int = 0                 # 缺分割檔時，上次嘗試時有幾個
+    swap: bool = False               # 重新下載：新檔案驗證後才換掉同一個位置的舊檔案
+    old: str = ""                    # 換下來的舊檔案，等主執行緒移到資源回收筒
+    x_want: str = ""                 # 重新下載時選的：yes（完成後解壓縮）、no（不要）；空字串照選項
     # 解壓縮狀態：空字串、parts（等分割檔）、wait、run、ok、skip、hold（等空間）、fail
     x: str = ""
     x_note: str = ""
@@ -327,7 +330,7 @@ class Task:
 
     SAVED = ("link", "xh", "handle", "key", "size", "folder", "parts", "token", "expiry", "uploaded", "state",
              "x", "x_note", "x_dir", "x_need", "held", "start_at", "join",
-             "title", "bare", "batch", "lock", "fail", "warned", "x_why", "memo", "message", "x_own")
+             "title", "bare", "batch", "lock", "fail", "warned", "x_why", "memo", "message", "x_own", "swap", "x_want")
     X_TEXT = {"parts": "等其他分割檔", "wait": "等待解壓縮", "ok": "已解壓縮", "skip": "未解壓縮", "hold": "等待空間"}
 
     @property
@@ -396,7 +399,7 @@ class Task:
         """依磁碟上的檔案更新進度。大小相同不代表內容正確，只標記起來等待驗證。"""
         if self.state == DONE:
             self.state = PAUSE
-        self.exists = os.path.isfile(long_path(self.path)) and size_of(self.path) == self.size
+        self.exists = not self.swap and os.path.isfile(long_path(self.path)) and size_of(self.path) == self.size
         self.done = self.size if self.exists else min(size_of(self.part) or 0, self.size)
 
 
@@ -414,6 +417,7 @@ class Engine(QObject):
     _x_finished = Signal(object)
     _checked = Signal(dict)
     _online = Signal()
+    _answer = Signal(object, object)            # (要呼叫的函式, 背景工作的結果)
 
     def __init__(self, state_file=None, parent=None, api=None):
         super().__init__(parent)
@@ -475,6 +479,7 @@ class Engine(QObject):
         self._x_finished.connect(self._on_extracted)
         self._checked.connect(self._on_checked)
         self._online.connect(self._on_online)
+        self._answer.connect(self._on_answer)
         self._load()
         self.timer = QTimer(self, interval=500, timeout=self._tick)
         self.timer.start()
@@ -1083,10 +1088,24 @@ class Engine(QObject):
             self.save_history()
             if not t.kept:                      # 沿用原有檔案的沒有下載，不計入統計
                 self.count(t.size)
-            if self.will_extract(t) and not t.kept:
+            self._drop_old(t)
+            want, t.x_want = t.x_want, ""
+            if (want == "yes" and extractor.volume_of(t.name) or not want and self.will_extract(t)) and not t.kept:
                 self.extract([t])
         self._fill()
         self._extract_next()
+
+    def _drop_old(self, t):
+        """重新下載完成後，把換下來的舊檔案移到資源回收筒。"""
+        old, t.old = t.old, ""
+        if not old:
+            return
+        try:
+            trash(old)
+            t.say(tr("舊檔案已移到資源回收筒"))
+        except OSError as e:
+            log.error("trash old file", e)
+            t.say(tr("舊檔案無法移到資源回收筒，已改名為「{0}」保留", Path(old).name))
 
     def _go_offline(self):
         """停止開始新的下載，在背景定期確認，連得到網站就全部繼續。"""
@@ -1132,6 +1151,77 @@ class Engine(QObject):
         if self.quota_until:
             self.quota_until = 1.0              # 已經過去的時間，交給 _fill 重新開始
             self._fill()
+
+    # ---------- 重新下載 ----------
+    def ask(self, work, then):
+        """在背景執行 work，完成後在主執行緒呼叫 then(結果)；出錯時結果是那個例外。"""
+        def run():
+            try:
+                result = work()
+            except Exception as e:
+                result = e
+            try:
+                if not self.closing.is_set():
+                    self._answer.emit(then, result)
+            except RuntimeError:
+                pass                            # 程式正在結束
+        threading.Thread(target=run, daemon=True).start()
+
+    @Slot(object, object)
+    def _on_answer(self, then, result):
+        if not self.closing.is_set():
+            then(result)
+
+    def can_again(self, t):
+        """可以重新下載：已經下載完，而且沒有在解壓縮。"""
+        return t.state == DONE and not t.lock and not t.busy and t.x not in ("run", "wait") and t not in self.x_group
+
+    def whole_sets(self, tasks):
+        """tasks 有沒有包含每一套分割檔的全部；只有一部分時，新檔案不能改名或換資料夾，否則無法解壓縮。"""
+        return all(o in tasks for g in self.groups(self.tasks) if len(g) > 1 and any(t in g for t in tasks) for o in g)
+
+    def again(self, tasks, keep=False, unzip=True):
+        """從頭下載已完成的檔案。keep：舊檔案留著，新檔案另外命名；否則新檔案驗證後才換掉舊的。回傳實際開始幾個。"""
+        tasks = [t for t in tasks if t in self.tasks and self.can_again(t)]
+        if keep and tasks and self.whole_sets(tasks):
+            for g in self.groups(tasks):
+                if len(g) > 1:                  # 分割檔改名就認不出來，所以整套放進新資料夾
+                    self.allocate(g)
+                elif there(g[0].path):
+                    self._number(g[0])
+        for t in tasks:
+            t.swap, t.x_want = True, "yes" if unzip else "no"
+            t.x = t.x_note = t.x_why = t.x_dir = t.fail = t.note = t.old = ""
+            t.x_own, t.x_need, t.x_pct, t.x_tried, t.kept, t.held, t.start_at = False, 0, 0, 0, False, False, None
+            try:
+                if there(t.part):
+                    os.remove(long_path(t.part))        # 從頭下載，不沿用以前留下的暫存檔
+            except OSError as e:
+                log.error("old part", e)
+            t.state, t.stop, t.route = WAIT, threading.Event(), 0
+            t.look_at_disk()
+            t.say(tr("重新下載"))
+        self.next_save = 0.0
+        self._fill()
+        return len(tasks)
+
+    def _number(self, t):
+        """改成「檔名 (2).zip」這種沒有人用的名稱。"""
+        stem, ext = os.path.splitext(re.sub(r" \(\d+\)(?=(\.[^.]*)?$)", "", t.parts[-1]))
+        used = {str(o.path).lower() for o in self.tasks if o is not t}
+        for n in range(2, 10000):
+            p = t.path.with_name(f"{stem} ({n}){ext}")
+            if not there(p) and str(p).lower() not in used and not there(p.with_name(f"{p.name}.{t.handle}.part")):
+                t.parts = [*t.parts[:-1], p.name]
+                return
+        raise RuntimeError(tr("找不到可用的檔案名稱"))
+
+    def look_up(self, link, password, folder):
+        """讀取一個連結的檔案，不影響正在讀取的其他連結。在背景執行緒呼叫。"""
+        try:
+            return self._list(link, password, None, folder)
+        except Stopped:
+            raise RuntimeError(tr("讀取中斷，請再試一次")) from None
 
     def extract(self, tasks):
         """排入解壓縮；分割檔會連同整組。"""
@@ -1216,6 +1306,8 @@ class Engine(QObject):
             self.x_ended = now                  # 密碼錯誤等很快就結束的不算，不用休息
         self._free.clear()
         self.next_save = 0.0
+        if g and "instead" in self.x_info:
+            g[0].say(tr("選項裡的程式不適用這個檔案，已改用 {0}", self.x_info["instead"]))
         if isinstance(result, tuple):
             dest, used = result
             for t in g[:used]:
@@ -1637,7 +1729,9 @@ class Engine(QObject):
             raise Stopped
 
     def _download(self, t, stop):
-        if there(t.path):               # 不論大小，已有檔案就不能直接覆蓋
+        if t.swap and there(t.path) and not os.path.isfile(long_path(t.path)):
+            t.swap = False              # 同名的是資料夾，不能換掉
+        if there(t.path) and not t.swap:        # 不論大小，已有檔案就不能直接覆蓋
             if size_of(t.path) != t.size or not os.path.isfile(long_path(t.path)):
                 raise Conflict
             self._note(t, stop, "驗證中")
@@ -1656,16 +1750,22 @@ class Engine(QObject):
                 self._fetch(t, stop)
                 self._note(t, stop, "驗證中")
                 if self._verify(t, stop, t.part):
-                    if there(t.path):           # 下載期間出現的同名檔案也要保留
+                    if there(t.path) and not t.swap:        # 下載期間出現的同名檔案也要保留
                         raise Conflict
                     extractor.mark_from_web(t.path.parent, [t.part.name])
                     with self.lock:             # 和暫停、移除互斥：不會在取消之後才出現完成的檔案
                         if stop.is_set():
                             raise Stopped
+                        aside = self._step_aside(t) if t.swap and there(t.path) else None
                         try:
                             os.rename(long_path(t.part), long_path(t.path))     # Windows 上目的地存在時會失敗，不會覆蓋
-                        except FileExistsError:
-                            raise Conflict from None
+                        except OSError as e:
+                            if aside:                   # 換不成就把舊檔案放回原位
+                                os.rename(long_path(aside), long_path(t.path))
+                            if isinstance(e, FileExistsError):
+                                raise Conflict from None
+                            raise
+                        t.swap, t.old = False, str(aside or "")
                     return
                 os.remove(long_path(t.part))
                 t.done = 0
@@ -1692,6 +1792,18 @@ class Engine(QObject):
                 if fails > self.max_retry:
                     raise
                 self._retry(t, stop, e, fails)
+
+    @staticmethod
+    def _step_aside(t):
+        """舊檔案先改名讓出位置，新檔案放好後才移到資源回收筒。"""
+        stem, ext = os.path.splitext(t.path.name)
+        aside = next(p for n in range(1, 10000) if not there(p := t.path.with_name(f"{stem} ({tr('舊')}{n if n > 1 else ''}){ext}")))
+        try:
+            os.rename(long_path(t.path), long_path(aside))
+        except OSError as e:
+            log.error("old file is busy", e)
+            raise RuntimeError(tr("舊檔案正被其他程式使用，關閉那個程式後再按「開始」，不用重新下載")) from e
+        return aside
 
     def _retry(self, t, stop, e, fails):
         wait = min(300, 5 * 2 ** (fails - 1))

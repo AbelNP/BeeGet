@@ -664,7 +664,8 @@ def test_toolbar_always_fits(window, width):
     window.show()
     M.QApplication.processEvents()
     assert window.bar.sizeHint().width() <= width
-    assert window.graph.isVisible() is (width >= 1060)
+    assert window.graph.isVisible() is window.graph_fits
+    assert window.graph_fits or width < 1000                    # 放得下就要顯示，不看固定的寬度
 
 
 def test_stats_button_and_menu(window, monkeypatch):

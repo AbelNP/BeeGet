@@ -85,6 +85,17 @@ def on_battery():
         return False
 
 
+def full_screen():
+    """正在全螢幕看影片、玩遊戲或簡報。讀不到或不是 Windows 時是 False。"""
+    if os.name != "nt":
+        return False
+    state = ctypes.c_int(0)
+    try:
+        return ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0 and state.value in (2, 3, 4)
+    except (OSError, AttributeError):
+        return False
+
+
 def idle_seconds():
     """多久沒有動鍵盤和滑鼠。讀不到或不是 Windows 時回傳 None。只取時間，不知道按了什麼。"""
     if os.name != "nt":

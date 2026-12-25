@@ -194,10 +194,10 @@ def test_slow_down_while_in_use(w, monkeypatch):
     w.engine.tasks = [task()]; w.engine.tasks[0].state = E.RUN
     w.on_second(); assert w.engine.limit.rate == 0 and not X.pause.is_set()         # 預設關閉
     w.settings.setValue("busy_slow", True); w.settings.setValue("busy_rate", 3.0); w.settings.setValue("busy_unzip", True)
-    w.on_second(); assert w.engine.limit.rate == 3 * 1024**2 and X.pause.is_set() and "使用電腦中" in w.s_sched.text()
+    w.on_second(); assert w.engine.limit.rate == 3 * 1024**2 and X.pause.is_set() and "放慢下載" in w.busy_strip.title.text()
     w.settings.setValue("limit", 1.0); w.on_second(); assert w.engine.limit.rate == 1024**2        # 取較低的
-    w.settings.setValue("limit", 0.0); idle[0] = M.AWAY
-    w.on_second(); assert w.engine.limit.rate == 0 and not X.pause.is_set() and "使用電腦中" not in w.s_sched.text()
+    w.settings.setValue("limit", 0.0); idle[0] = M.AWAY * 60
+    w.on_second(); assert w.engine.limit.rate == 0 and not X.pause.is_set() and "沒有人使用電腦" in w.busy_strip.title.text()
     idle[0] = None; w.on_second(); assert w.engine.limit.rate == 0                  # 判斷不出來就全速
     idle[0] = 1.0; w.on_second(); w.settings.setValue("busy_unzip", False); w.on_second(); assert not X.pause.is_set()
 
@@ -531,7 +531,7 @@ def test_failed_save_keeps_the_links(many, monkeypatch):
 
 
 def test_pasted_order_is_kept(many):
-    """自己排過順序時，同一批照貼上的順序排在最後，不管哪個先讀完；使用者移動過的不受影響。"""
+    """自己排過順序時，同一批照貼上的順序排在後面，不管哪個先讀完；使用者移動過的不受影響。"""
     w = many; w.settings.setValue("manual", True); old = task("https://transfer.it/t/" + "Z" * 12); w.engine.tasks = [old]
     come(w, C, "c"); come(w, A, "a"); assert links_of(w) == [old.link, A, C]
     w.engine.tasks.insert(0, w.engine.tasks.pop()); come(w, B, "b"); assert links_of(w) == [C, old.link, A, B]

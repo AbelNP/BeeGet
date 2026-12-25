@@ -15,7 +15,7 @@ CJK = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
 
 
 def used():
-    for name in ("main", "engine", "client", "extractor"):
+    for name in ("main", "engine", "client", "extractor", "sound"):
         for n in ast.walk(ast.parse((ROOT / f"{name}.py").read_text(encoding="utf-8"))):
             if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "tr" and isinstance(n.args[0], ast.Constant):
                 yield n.args[0].value
@@ -41,7 +41,7 @@ def test_no_unused_or_untranslated():
     keep = {"繁體中文", "語言（Language）：", "語言（Language）", "重新開啟程式後，會改用新的語言。\nRestart BeeGet to apply the new language."}
     bad = [k for k, v in lang.EN.items() if CJK.search(v) and k not in keep]
     assert not bad
-    source = "".join((ROOT / f"{n}.py").read_text(encoding="utf-8") for n in ("main", "engine", "client", "extractor"))
+    source = "".join((ROOT / f"{n}.py").read_text(encoding="utf-8") for n in ("main", "engine", "client", "extractor", "sound"))
     have = set(used())
     assert not [k for k in lang.EN if k not in have and f'"{k}"' not in source]
 
