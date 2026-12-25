@@ -30,6 +30,9 @@ A Windows download manager for [transfer.it](https://transfer.it). Copy a link t
 - **Hands-off**: download copied links without asking, slow down while you use the computer with a visible countdown, find archive passwords in the sender's message, install 7-Zip in one click
 - **Remember what files are for**: write a purpose when you add a download; the sender's message and archive contents are kept too, and all of it is searchable
 - **Manage the list**: search, move to the top, import and export links, and delete files along with their entries
+- **Download now**: right-click an urgent file to start it first, without changing the list order
+- **Finish, then exit**: when files are being verified or extracted, BeeGet can finish them and then close by itself
+- **Clear status**: hover over a status to see what it means, or over the notification area icon to see the speed and finish time; press F1 for shortcuts
 - **Download history**: search files you downloaded before, and export them as CSV
 - **Stats**: totals for today, this month and all time, average and top speed, and charts for 7 days, 30 days or 12 months
 - **Sounds**: when downloads finish or fail, with sounds you can choose

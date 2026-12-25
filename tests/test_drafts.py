@@ -33,7 +33,7 @@ def make(tmp_path, monkeypatch):
     for w in made:
         if not w.quitting:              # 測試裡已經關過的不能再關一次
             w.quitting = True; w.close()
-    for x in QApplication.topLevelWidgets():
+    for x in [x for x in QApplication.topLevelWidgets() if not x.inherits("QListView")]:     # 輸入建議的清單由輸入框自己刪除
         x.deleteLater()
     QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 

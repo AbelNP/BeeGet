@@ -35,7 +35,7 @@ def close_windows():
     from PySide6.QtCore import QCoreApplication, QEvent
     from PySide6.QtWidgets import QApplication
     if isinstance(QApplication.instance(), QApplication):
-        for w in QApplication.topLevelWidgets():
+        for w in [x for x in QApplication.topLevelWidgets() if not x.inherits("QListView")]:     # 輸入建議的清單由輸入框自己刪除
             w.hide(); w.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
     gc.collect()

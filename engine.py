@@ -47,7 +47,6 @@ BACKUP_EVERY = 600          # 清單備份的間隔
 SAVE_EVERY = 3              # 進度變動時，清單最多隔幾秒存一次
 KEEP_LOG = 20               # 重開程式後，每個檔案保留最近幾筆訊息
 NET_WAIT = (5, 10, 20, 30)   # 斷網時，隔幾秒再試一次；之後固定用最後一個
-RESERVED = re.compile(r"^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$", re.I)
 
 READERS = 3                     # 同時讀取幾個連結；太多會被網站限制
 
@@ -106,6 +105,52 @@ class Busy(Quota):
     """網站回應要求太頻繁（HTTP 429，或 503 並指定時間）。"""
 
 
+class Turns:
+    """大量讀寫硬碟的工作輪流做：同一顆硬碟一次只有一件，不同硬碟可以同時。
+
+    清理暫存最先，再來是驗證；這兩種都沒有在做、也沒有在排隊時，才開始解壓縮。已經開始的不會被打斷。
+    """
+    SWEEP, VERIFY = 0, 1
+
+    def __init__(self):
+        self.cond, self.line, self.held, self.n = threading.Condition(), [], [], 0
+
+    def queue(self, disk, rank):
+        """排隊；回傳號碼牌，之後交給 wait 和 leave。"""
+        with self.cond:
+            self.n += 1
+            ticket = (rank, self.n, disk)
+            self.line.append(ticket)
+            return ticket
+
+    def wait(self, ticket, stop):
+        """等到輪到為止；中途 stop 時丟出 Stopped。"""
+        disk = ticket[2]
+        with self.cond:
+            while any(disk in h for h in self.held) or min(x for x in self.line if x[2] == disk) != ticket:
+                if stop.is_set():
+                    raise Stopped
+                self.cond.wait(0.2)
+            self.line.remove(ticket)
+            self.held.append(ticket)
+
+    def grab(self, disks):
+        """解壓縮用，不等待：現在就能做才回傳號碼牌，否則 None。"""
+        with self.cond:
+            if any(d in h for d in disks for h in (*self.held, *self.line)):
+                return None
+            self.n += 1
+            self.held.append(ticket := (2, self.n, *disks))
+            return ticket
+
+    def leave(self, ticket):
+        with self.cond:
+            for x in (self.line, self.held):
+                if ticket in x:
+                    x.remove(ticket)
+            self.cond.notify_all()
+
+
 def retry_after(value, default=60):
     """Retry-After 標頭：秒數或日期。限制在 10 秒到 1 小時，避免錯誤的值讓下載停太久或太密集。"""
     try:
@@ -126,6 +171,8 @@ def when_text(ts):
     return f"{then:%m-%d %H:%M}"
 
 
+LEFT = re.compile(r".+\.[A-Za-z0-9_-]{8}\.part")      # 下載中的暫存檔：檔名.檔案代碼.part，見 Task.part
+MAX_CHECKING = 20               # 同時有幾個在等驗證時，先不要再開始新的下載
 ROUTES = 3                      # 有幾種下載方式，見 Client.source
 
 
@@ -239,7 +286,7 @@ def explain(e):
 def safe_name(name):
     """檔名來自網路，不可信任：去除路徑符號與 Windows 不允許的字元。"""
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "").rstrip(". ").strip()
-    if not name or RESERVED.match(name):
+    if not name or extractor.RESERVED.match(name):
         name = "_" + name
     if len(name) > 150:
         stem, ext = os.path.splitext(name)
@@ -332,10 +379,16 @@ class Task:
     x_unsure: bool = False           # 無法確認用到哪些分割檔，清理壓縮檔時要略過
     x_need: int = 0
     x_pct: int = 0
+    checking: bool = False           # 下載好了，正在驗證或等著驗證；不占用下載名額
+    v_pct: int = 0
+    pw_tries: int = 0
+    toil: float = 0.0                # 這次驗證或解壓縮已經做了幾秒，不含暫停；用來估計還要多久
+    rush: bool = False               # 使用者按了「立即下載」，比清單順序優先
+    fresh: bool = False              # 剛完成，還沒在「已完成」看過
 
     SAVED = ("link", "xh", "handle", "key", "size", "folder", "parts", "token", "expiry", "uploaded", "state",
              "x", "x_note", "x_dir", "x_need", "held", "start_at", "join",
-             "title", "bare", "batch", "lock", "fail", "warned", "x_why", "memo", "message", "x_own", "swap", "x_want", "ended", "x_unsure")
+             "title", "bare", "batch", "lock", "fail", "warned", "x_why", "memo", "message", "x_own", "swap", "x_want", "ended", "x_unsure", "fresh")
     X_TEXT = {"parts": "等其他分割檔", "wait": "等待解壓縮", "ok": "已解壓縮", "skip": "未解壓縮", "hold": "等待空間"}
 
     @property
@@ -354,12 +407,20 @@ class Task:
             return tr("定時 {0}", when_text(self.start_at))
         if self.state == FAIL:
             return tr(self.fail or self.note or FAIL)
+        if self.note == "驗證中":
+            return tr("驗證中 {0}%", self.v_pct)
         return tr(self.note or self.state)
 
     @property
     def hopeless(self):
         """連結已經失效或沒有權限，重試也沒用。"""
         return self.state == FAIL and any(self.fail in (x, tr(x)) for x in HOPELESS)
+
+    @property
+    def work_left(self):
+        """驗證或解壓縮大約還要幾秒；太早還看不準時是 None。"""
+        pct = self.x_pct if self.x == "run" else self.v_pct if self.note in ("驗證中", "驗證暫停") else 0
+        return self.toil * (100 - pct) / pct if pct >= 2 and self.toil >= 3 else None
 
     @property
     def why(self):
@@ -441,6 +502,7 @@ class Engine(QObject):
         self.pw_busy = False                    # 正在背景驗證密碼
         self.http = self._new_http()
         self.state_file = Path(state_file) if state_file else None
+        extractor.journal = self.state_file.with_name("stages.json") if self.state_file else None
         self._saved = None
         self._scan = 0               # 讀取連結的批次編號，取消時加一
         self._awake = None
@@ -460,6 +522,7 @@ class Engine(QObject):
         self.next_backup = 0.0
         self.quota_until = 0.0       # 流量額度恢復的時間；0 表示沒有在等
         self.probe = []              # 額度等待後開始的任務：[(任務, 開始時的進度)]
+        self.ticked = time.monotonic()
         self.probing, self.quota_tries = False, 0       # probing：已經再試，還不確定能不能下載
         self.quota_site = 0.0        # 網站說的恢復時間；0 表示沒說
         self.naming = "title"        # 資料夾名稱：code（標題_代碼）、title（只用標題）、none（不建立）
@@ -472,7 +535,11 @@ class Engine(QObject):
         self.x_info = {}             # 和 extractor.extract 交換的資訊，見那裡的說明
         self.x_cancel = False        # 使用者按了「停止解壓縮」
         self.x_begin = self.x_ended = 0.0       # 最近一組開始、結束的時間，用來計算休息
-        self._free = {}
+        self._free, self._asking = {}, set()    # 可用空間的快取，和正在背景更新的磁碟
+        self.turns, self.x_turn = Turns(), None
+        self.pw_turn = 0                        # 密碼有變動就加一，見 early_passwords
+        self.last_lap = False                   # 做完目前的驗證和解壓縮就要結束，不再開始新的
+        self.unwanted, self.keep_unwanted = set(), lambda: None      # 使用者刪掉、不再建議的用途，和存檔的方法（由主視窗提供）
         self.history_file = self.state_file.with_name("history.json") if self.state_file else None
         self.stats_file = self.state_file.with_name("stats.json") if self.state_file else None
         self.stats_dirty, self.last_tick, self.next_stats = False, 0.0, 0.0
@@ -613,15 +680,17 @@ class Engine(QObject):
             expiry = e                  # 沒有公開文件的欄位，只接受合理的未來時間
         message = info.get("message")
         message = message.strip()[:2000] if isinstance(message, str) else ""
-        title = safe_name((info.get("title") or "transfer")[:80])
+        title = info.get("title")
+        title = safe_name((title if isinstance(title, str) and title else "transfer")[:80])
         naming = self.naming
         base = {"title": [title], "none": []}.get(naming, [safe_name(f"{title}_{xh}")])
         out, used, batch = [], set(), uuid.uuid4().hex[:12]
         for f in files:
             parts = [*base, *map(safe_name, f["dirs"]), safe_name(f["name"])]
-            if "/".join(parts).lower() in used:
-                stem, ext = os.path.splitext(parts[-1])
-                parts[-1] = f"{stem}_{f['handle']}{ext}"
+            (stem, ext), n = os.path.splitext(parts[-1]), 1
+            while "/".join(parts).lower() in used:      # 加上代碼後還是可能和別的檔案同名，所以一直換到不重複
+                parts[-1] = f"{stem}_{f['handle']}{f'_{n}' if n > 1 else ''}{ext}"
+                n += 1
             used.add("/".join(parts).lower())
             t = Task(link, xh, f["handle"], f["key"], f["size"], folder, parts, token, expiry, f["time"], batch=batch,
                      title=title, bare=naming == "none", message=message)
@@ -738,7 +807,7 @@ class Engine(QObject):
             if t.state in (WAIT, RUN):
                 with self.lock:
                     t.stop.set()
-                    t.state, t.speed, t.note, t.held = PAUSE, 0, "", True
+                    t.state, t.speed, t.note, t.held, t.rush = PAUSE, 0, "", True, False
                 t.say(tr("已暫停，下次會從中斷處繼續"))
         self._fill()
 
@@ -810,8 +879,8 @@ class Engine(QObject):
         self._save()
         if self.stats_dirty:
             self.save_stats()
-        busy = [t.thread for t in self.tasks if t.busy]
-        for t in self.tasks:
+        busy = [t.thread for t in (*self.tasks, *self.leaving) if t.busy]        # 剛移除的可能還沒停下來
+        for t in (*self.tasks, *self.leaving):
             t.stop.set()
         self.x_stop.set()
         extractor.pause.clear()
@@ -820,16 +889,50 @@ class Engine(QObject):
         end = time.monotonic() + 3
         for th in busy:
             th.join(max(0, end - time.monotonic()))
+        self._save()                            # 停下來之前可能又有變動，再存一次；沒有變動就不會寫入
         self._purge(force=True)
         self.http.close()
         self.client.close()
+
+    def wind_down(self, on):
+        """準備結束：下載先停，只把已經在做的驗證和解壓縮做完。on 為 False 時恢復。"""
+        self.last_lap = on
+        if on:
+            for t in self.tasks:
+                if t.state == RUN and t.note not in ("驗證中", "驗證暫停"):
+                    self._put_back(t)
+        self._fill()
+
+    def working(self):
+        """正在驗證或解壓縮的，中斷就要從頭來。"""
+        return [t for t in self.tasks if t.state == RUN and t.note in ("驗證中", "驗證暫停") or t in self.x_group]
+
+    def _put_back(self, t):
+        """停下來，改回等待中；之後會從中斷處繼續。"""
+        with self.lock:
+            t.stop.set()
+            t.state, t.speed, t.note = WAIT, 0, ""
+
+    def hurry(self, tasks):
+        """立即下載：排到最先。名額滿了，就讓清單最後面的先等一下。"""
+        tasks = [t for t in tasks if not t.lock and t.state in (WAIT, PAUSE, FAIL)]
+        for t in tasks:
+            t.state, t.note, t.fail, t.held, t.start_at, t.rush = WAIT, "", "", False, None, True
+            t.say(tr("立即下載"))
+        running = [t for t in self.tasks if t.state == RUN and not t.checking]
+        over = min(len(tasks), self.jobs) - max(0, self.jobs - len(running))
+        for t in [t for t in reversed(running) if not t.rush][:max(0, over)]:
+            self._put_back(t)
+            t.say(tr("先讓「立即下載」的檔案下載，之後從中斷處繼續"))
+        self._fill()
+        return tasks
 
     def _fill(self):
         for t in self.tasks:
             if t.state == WAIT and t.note != "等待空間":
                 t.note = "" if self.allowed else "暫時停止" if self.hold_why == "paused" else "等待接電源" if self.hold_why == "battery" else "等待時段"
         self.space_short = 0
-        if not self.allowed:
+        if not self.allowed or self.last_lap:
             self.changed.emit()
             return
         if self.offline:
@@ -850,14 +953,15 @@ class Engine(QObject):
             self.quota_until, self.probing, self.probe = 0.0, True, []
         self.leaving = [t for t in self.leaving if t.busy]
         parts = {str(t.part).lower() for t in self.leaving}     # 舊執行緒還握著的暫存檔
-        room = self.jobs - sum(t.state == RUN or t.busy for t in self.tasks) - len(self.leaving)
+        checking = sum(t.checking for t in self.tasks)          # 驗證不用網路，不占用下載名額；排太多時才停下來等
+        room = self.jobs - sum((t.state == RUN or t.busy) and not t.checking for t in self.tasks) - len(self.leaving) - max(0, checking - MAX_CHECKING)
         if self.probing:
             # 檔案可能從頭下載，進度變少時從新的位置開始算
             self.probe = [(t, min(begin, t.done) if t.state == RUN else begin) for t, begin in self.probe]
             if any(t.state == DONE and not t.kept or t.state == RUN and t.done > begin for t, begin in self.probe):
                 self.probing, self.probe, self.quota_tries = False, [], 0       # 有資料進來，真的可以下載了
                 log.event("quota is back")
-        for t in self.tasks:
+        for t in sorted(self.tasks, key=lambda t: not t.rush):
             if room <= 0:
                 break
             if t.state == WAIT and not t.busy and str(t.part).lower() not in parts:     # 剛暫停的要等舊執行緒結束
@@ -880,10 +984,13 @@ class Engine(QObject):
 
     def _tick(self):
         now, active, got = time.monotonic(), False, 0
+        last, self.ticked = self.ticked, now
         wall, self.wall = self.wall, time.time()
         if self.wall - wall > 30:               # 計時器每 0.5 秒執行一次，隔這麼久代表電腦睡眠過
             self._wake_up()
         for t in self.tasks:
+            if (t.note == "驗證中" or t.x == "run") and not extractor.pause.is_set() and last < now:
+                t.toil += min(now - last, 2)
             if t.state == RUN:
                 active = True
                 t0, d0 = t.mark
@@ -956,17 +1063,38 @@ class Engine(QObject):
 
     # ---------- 磁碟空間 ----------
     def free(self, path):
-        """可用空間；兩秒內重複查詢用快取。"""
+        """可用空間；兩秒內重複查詢用快取。
+
+        硬碟很忙時，查詢可能要等，所以舊一點的先回傳，同時在背景更新；完全沒有或太舊的才直接查。
+        """
         p = Path(path)
-        while not p.exists() and p != p.parent:
-            p = p.parent
-        key, now = p.anchor.lower(), time.monotonic()
-        if key not in self._free or now - self._free[key][1] > 2:
+        key, now, cache = p.anchor.lower(), time.monotonic(), self._free
+
+        def ask(p=p):
+            while not p.exists() and p != p.parent:
+                p = p.parent
+            return shutil.disk_usage(p).free
+
+        def later():
             try:
-                self._free[key] = (shutil.disk_usage(p).free, now)
+                cache_now = ask(), time.monotonic()
+                if self._free.get(key) is old:      # 期間有檔案增減，快取已經清掉的，不能放回舊的
+                    self._free[key] = cache_now
+            except OSError:
+                if self._free.get(key) is old:
+                    self._free.pop(key, None)
+            finally:
+                self._asking.discard(key)
+        old = cache.get(key)
+        if not old or now - old[1] > 30:
+            try:
+                cache[key] = old = ask(), now
             except OSError:
                 return 0
-        return self._free[key][0]
+        elif now - old[1] > 2 and key not in self._asking:
+            self._asking.add(key)
+            threading.Thread(target=later, daemon=True).start()
+        return old[0]
 
     @staticmethod
     def drive(path):
@@ -977,15 +1105,27 @@ class Engine(QObject):
 
     def sweep_stages(self):
         """開啟程式後，在背景清掉上次解壓縮到一半留下的暫存資料夾。"""
-        parents = {self.x_parent(t) for t in self.tasks if not t.lock} | {str(t.path.parent) for t in self.tasks if not t.lock}
+        disks = {}
+        for p in extractor.unfinished():
+            disks.setdefault(self.drive(p), []).append(p)
+        line = [(self.turns.queue(d, Turns.SWEEP), ps) for d, ps in disks.items()]      # 先排好，解壓縮才不會搶先
 
         def work():
             try:
-                if n := extractor.sweep(parents):
-                    log.event(f"removed {n} unfinished extraction folder(s)")
+                for ticket, ps in line:
+                    self.turns.wait(ticket, self.closing)
+                    if n := extractor.sweep(ps):
+                        log.event(f"removed {n} unfinished extraction folder(s)")
+                    self.turns.leave(ticket)
+            except Stopped:
+                pass
             except Exception as e:
                 log.error("sweep", e)
-        threading.Thread(target=work, daemon=True).start()
+            finally:
+                for ticket, _ in line:
+                    self.turns.leave(ticket)
+        if line:
+            threading.Thread(target=work, daemon=True).start()
 
     def _short_for(self, t):
         """開始下載 t 之前還差多少空間；0 表示足夠。"""
@@ -1017,7 +1157,9 @@ class Engine(QObject):
 
     def forget_checks(self):
         """密碼可能換過了，重新驗證先前不對的。"""
+        self.pw_turn += 1
         for t in self.tasks:
+            t.pw_tries = 0
             if t.pw_bad in ("wrong", "none"):
                 t.pw_bad = ""
 
@@ -1044,11 +1186,17 @@ class Engine(QObject):
 
             def then(result, t=t, tries=tries):
                 self.pw_busy = False
-                t.pw_bad = result if isinstance(result, str) else "ok"
+                if t not in self.tasks or turn != self.pw_turn:     # 檢查途中移除了，或換了密碼：這次的結果不算
+                    return
+                if not isinstance(result, str):                     # 剛好在改名，或被防毒軟體占用：再試幾次就好
+                    t.pw_tries += 1
+                    t.pw_bad = "ok" if t.pw_tries >= 5 else ""
+                    return
+                t.pw_bad = result
                 if t.pw_bad in ("wrong", "none"):
                     t.say(tr("先檢查了密碼：不對，請重新輸入") if tries else tr("先檢查了壓縮檔：需要解壓縮密碼，請輸入"))
                     self.bad_password.emit(t)
-            self.pw_busy = True
+            self.pw_busy, turn = True, self.pw_turn
             self.ask(work, then)
             return
 
@@ -1158,7 +1306,7 @@ class Engine(QObject):
         if state == "conflict":
             self._move_aside(t)
         if state == DONE:
-            t.ended = time.time()
+            t.ended, t.rush, t.fresh = time.time(), False, True
             old = self.history.get(t.id)        # 重新下載時沒有寫用途，沿用以前的
             more = {k: v for k, v in (("title", t.title if t.title != "transfer" else ""), ("message", t.message)) if v}
             self.history[t.id] = row_of(t.name, t.size, int(time.time()), str(t.path), t.memo or (full_row(old)[4] if old else ""), more)
@@ -1358,18 +1506,22 @@ class Engine(QObject):
                 self.extract([t])
             if any(o.x == "parts" and o.x_tried != len(g) for o in g) and all(o.state == DONE for o in g) and self.complete(g):
                 self.extract([o for o in g if o.x == "parts"][:1])
-            if t.x != "wait" or resting or extractor.pause.is_set() or self.hold_why in ("paused", "battery"):
+            if t.x != "wait" or resting or self.last_lap or extractor.pause.is_set() or self.hold_why in ("paused", "battery"):
                 continue
+            turn = self.turns.grab({self.drive(self.x_parent(t)), *(self.drive(o.folder) for o in g)})
+            if not turn:
+                continue                        # 硬碟正在驗證或清理，等它做完
             own, common = self.passwords_for(t)
             own = [p for o in g for p in self.passwords_for(o)[0]] or own
             u = self.x_cfg = dict(self.unzip)       # 記住開始時的設定，途中改選項不影響這一組
             self.worked, self.x_cancel = True, False
             self.x_group, self.x_stop, self.x_begin = g, threading.Event(), time.time()
             for o in g:
-                o.x, o.x_pct = "run", 0
+                o.x, o.x_pct, o.toil = "run", 0, 0.0
             t.say(tr("開始解壓縮") + (tr("（{0} 個分割檔）", len(g)) if len(g) > 1 else ""))
             args = (u["tool"], [str(o.path) for o in g], self.x_parent(t), [*own, *common], u["clash"], self.x_stop)
-            self.x_info = {"guard": self._neighbours(g)}
+            self.x_info = {"guard": lambda g=g: self._neighbours(g)}
+            self.x_turn = turn
             self.x_thread = threading.Thread(target=self._x_work, args=(g, args), daemon=True)
             self.x_thread.start()
             self.changed.emit()
@@ -1378,7 +1530,7 @@ class Engine(QObject):
     def _neighbours(self, g):
         """解壓縮目的地裡，屬於其他任務的檔案或資料夾名稱（小寫），覆蓋時不能碰。"""
         root, out = Path(self.x_parent(g[0])), set()
-        for t in self.tasks:
+        for t in list(self.tasks):              # 會在解壓縮的執行緒裡呼叫
             if t not in g and not t.lock:
                 for p in (t.path, t.part):
                     if root in p.parents:
@@ -1386,6 +1538,7 @@ class Engine(QObject):
         return out
 
     def _x_work(self, g, args):
+        turn = self.x_turn
         def progress(pct):
             for o in g:
                 o.x_pct = pct
@@ -1398,6 +1551,8 @@ class Engine(QObject):
         except Exception as e:
             log.error("extract", e)
             result = extractor.ExtractError("broken", tr("解壓縮失敗：{0}", e))
+        finally:
+            self.turns.leave(turn)
         try:
             self._x_finished.emit(result)
         except RuntimeError:
@@ -1405,6 +1560,7 @@ class Engine(QObject):
 
     def _on_extracted(self, result):
         g, self.x_group = self.x_group, []
+        self.turns.leave(self.x_turn)
         now = time.time()
         if isinstance(result, tuple) or result is not None and now - self.x_begin >= 30:
             self.x_ended = now                  # 密碼錯誤等很快就結束的不算，不用休息
@@ -1416,7 +1572,7 @@ class Engine(QObject):
             dest, used = result
             for t in g[:used]:
                 t.x, t.x_dir, t.x_note, t.x_why, t.x_own = "ok", dest, "", "", self.x_info.get("own", False)
-                t.ended, t.x_unsure = now, used is None
+                t.ended, t.x_unsure, t.fresh = now, used is None, True
                 if t.id in self.history:        # 壓縮檔可能會刪除，下載紀錄改指向解開後的資料夾
                     name, size, when, _, memo, more = full_row(self.history[t.id])
                     if t is g[0] and self.x_info.get("files", ([], 0))[0]:     # 分割檔只記在第一個
@@ -1477,6 +1633,38 @@ class Engine(QObject):
         sure = [t for t in ok if not t.x_unsure and t.x_dir and there(t.x_dir)]
         return sure, len(ok) - len(sure)
 
+    def leftovers(self, folders, keep=()):
+        """不在清單裡的暫存檔：[(路徑, 大小, 修改時間)]，大的在前面。
+
+        folders：要找的儲存資料夾，連同裡面幾層；keep：剛移除、還能復原的任務，不算沒有用。
+        """
+        def parts():
+            return {os.path.normcase(str(t.part)) for t in (*self.tasks, *self.leaving, *(p[0] for p in self.purge), *keep) if not t.lock}
+        used, out, seen = parts(), {}, set()
+        line = [(Path(f), 1 if Path(f) == Path(Path(f).anchor) else 4) for f in folders if f]         # 磁碟機根目錄只看第一層，不要掃描整顆硬碟
+        line += [(Path(str(r[3])).parent, 1) for r in list(self.history.values()) if len(r) > 3 and r[3]]
+        line += [(t.path.parent, 1) for t in list(self.tasks) if not t.lock]
+        while line and len(seen) < 20000 and not self.closing.is_set():
+            folder, depth = line.pop()
+            if (key := os.path.normcase(str(folder)), depth) in seen:
+                continue
+            seen.add((key, depth))
+            try:
+                with os.scandir(long_path(folder)) as items:
+                    for x in items:
+                        if extractor._is_link(x.path):
+                            continue
+                        if x.is_dir(follow_symlinks=False):
+                            if depth > 1:
+                                line.append((folder / x.name, depth - 1))
+                        elif LEFT.fullmatch(x.name) and (path := os.path.normcase(str(folder / x.name))) not in used:
+                            st = x.stat(follow_symlinks=False)
+                            out[path] = folder / x.name, st.st_size, st.st_mtime
+            except OSError:
+                continue
+        used = parts()                          # 找的途中可能有新的加入
+        return sorted((v for k, v in out.items() if k not in used), key=lambda v: -v[1])
+
     # ---------- 統計 ----------
     def count(self, size):
         """計入今天的總量。和下載紀錄分開存，刪除紀錄或紀錄太多時數字仍然正確。"""
@@ -1507,8 +1695,9 @@ class Engine(QObject):
         return (sum(v[4] for v in days) / seconds if seconds else 0, max((v[3] for v in days), default=0))
 
     def save_stats(self):
-        self.stats_dirty = False
-        if self.stats_file:
+        if not self.stats_file:
+            self.stats_dirty = False
+        else:
             try:
                 if "stats" in self.unread:      # 開啟時讀不到，現在補讀並加上之後的數字
                     for day, old in self._read_stats(1).items():
@@ -1520,6 +1709,7 @@ class Engine(QObject):
                 tmp = self.stats_file.with_suffix(".tmp")
                 tmp.write_text(json.dumps(self.stats), encoding="utf-8")
                 os.replace(tmp, self.stats_file)
+                self.stats_dirty = False        # 存成功才算，失敗的話下一輪再存
             except OSError as e:
                 log.error("save stats", e)
 
@@ -1576,7 +1766,7 @@ class Engine(QObject):
             log.error("load history", e)
             store.set_aside(self.history_file)
             return {}
-        return {k: v for k, v in d.items() if isinstance(v, list) and len(v) >= 3 and all(isinstance(x, (int, float)) for x in v[1:3])}
+        return {k: v for k, v in d.items() if isinstance(v, list) and len(v) >= 3 and isinstance(v[1], (int, float)) and sane_time(v[2])}
 
     def _trim_files(self):
         """壓縮檔內容占太多空間時，捨棄最舊的內容，紀錄本身保留。"""
@@ -1590,10 +1780,23 @@ class Engine(QObject):
     def purposes(self, most=20):
         """用過的用途，最近的在前面。直接從清單和下載紀錄整理，刪除紀錄後就不會再出現。"""
         rows = sorted((r for r in self.history.values() if len(r) > 4 and r[4]), key=lambda r: r[2], reverse=True)
-        return list(dict.fromkeys([*(t.memo for t in reversed(self.tasks) if t.memo), *(str(r[4]) for r in rows)]))[:most]
+        used = dict.fromkeys([*(t.memo for t in reversed(self.tasks) if t.memo), *(str(r[4]) for r in rows)])
+        return [x for x in used if x not in self.unwanted][:most]
+
+    def forget_purpose(self, *texts):
+        """不再建議這些用途；已經寫在檔案上的不變。"""
+        self.unwanted |= set(texts)
+        self.keep_unwanted()
+
+    def use_purpose(self, text):
+        """使用者又輸入了，之後重新建議。"""
+        if text in self.unwanted:
+            self.unwanted.discard(text)
+            self.keep_unwanted()
 
     def set_purpose(self, ids, text):
         """修改用途，清單和下載紀錄一起改。"""
+        self.use_purpose(text)
         ids = set(ids)
         for t in self.tasks:
             if t.id in ids:
@@ -1783,12 +1986,10 @@ class Engine(QObject):
             except OSError as e:
                 log.error("back up list", e)
             return
-        kept = self.state_file.with_name(f"{self.state_file.stem}.bad-{time.strftime('%Y%m%d-%H%M%S')}.json")
+        kept = self.state_file
         try:                                    # 原檔留著，之後的存檔才不會蓋掉救得回來的內容
             if self.state_file.exists():
-                shutil.copy2(self.state_file, kept)
-            for old in sorted(self.state_file.parent.glob(f"{self.state_file.stem}.bad-*.json"))[:-5]:
-                old.unlink()
+                kept = store.set_aside(self.state_file)
         except OSError as e:
             log.error("keep bad list", e)
             # 無法保存原始損壞檔時，阻止後續 _save() 覆蓋。
@@ -1801,7 +2002,7 @@ class Engine(QObject):
                 self.load_problem = tr("下載清單損壞，而且沒有可用的備份，請重新加入連結。已下載一半的檔案可以接著下載。")
         else:
             self.load_problem = tr("下載清單有 {0} 筆資料無法讀取，已略過，其他的都還在。", bad)
-        if kept.exists():
+        if kept != self.state_file:
             self.load_problem += "\n" + tr("原本的檔案保留為 {0}", kept.name)
 
     # ---------- 下載（背景執行緒） ----------
@@ -1851,7 +2052,6 @@ class Engine(QObject):
         if there(t.path) and not t.swap:        # 不論大小，已有檔案就不能直接覆蓋
             if size_of(t.path) != t.size or not os.path.isfile(long_path(t.path)):
                 raise Conflict
-            self._note(t, stop, "驗證中")
             t.done = t.size
             if not self._verify(t, stop, t.path):
                 raise Conflict
@@ -1865,7 +2065,6 @@ class Engine(QObject):
             before = size_of(t.part) or 0
             try:
                 self._fetch(t, stop)
-                self._note(t, stop, "驗證中")
                 if self._verify(t, stop, t.part):
                     if there(t.path) and not t.swap:        # 下載期間出現的同名檔案也要保留
                         raise Conflict
@@ -1878,7 +2077,11 @@ class Engine(QObject):
                             os.rename(long_path(t.part), long_path(t.path))     # Windows 上目的地存在時會失敗，不會覆蓋
                         except OSError as e:
                             if aside:                   # 換不成就把舊檔案放回原位
-                                os.rename(long_path(aside), long_path(t.path))
+                                try:
+                                    os.rename(long_path(aside), long_path(t.path))
+                                except OSError as back:         # 放不回去也不能蓋掉真正的原因；舊檔案還在，只是換了名稱
+                                    log.error("put old file back", back)
+                                    t.say(tr("舊檔案無法移到資源回收筒，已改名為「{0}」保留", Path(aside).name))
                             if isinstance(e, FileExistsError):
                                 raise Conflict from None
                             raise
@@ -1965,7 +2168,7 @@ class Engine(QObject):
                 if r.status_code == 509:
                     left = r.headers.get("X-MEGA-Time-Left", "")
                     quota = max(quota or 0, int(left) if left.isdigit() else QUOTA_WAIT)
-                elif quota is None or r.status_code == 416 or r.status_code < 400 and not self._not_file(r, plain, t, have):
+                elif quota is None and error is None or r.status_code == 416 or r.status_code < 400 and not self._not_file(r, plain, t, have):
                     if quota is not None or error is not None:
                         log.event(f"download route {t.route} works")
                         t.say(tr("一般下載的額度用完，已改用網頁的下載方式") if quota is not None else tr("下載伺服器中斷連線，已改用網頁的下載方式"))
@@ -2048,10 +2251,25 @@ class Engine(QObject):
         return bool(m) and int(m[1]) == have and int(m[2]) < size and m[3] in ("*", str(size))
 
     def _verify(self, t, stop, path):
-        def check():
-            if stop.is_set():
-                raise Stopped
         if not t.size:                          # 空檔案沒有內容可以損壞；有些舊的上傳工具給的驗證碼是錯的
             return size_of(path) == 0
-        with open(long_path(path), "rb") as f:
-            return verify(f, t.key, check)
+        t.v_pct, t.checking, t.toil = 0, True, 0.0
+        ticket = self.turns.queue(self.drive(t.folder), Turns.VERIFY)
+        try:
+            self._note(t, stop, "等待驗證")
+            self.turns.wait(ticket, stop)
+            self._note(t, stop, "驗證中")
+            with open(long_path(path), "rb") as f:
+                def check():
+                    if extractor.pause.is_set():        # 有人在用電腦：先停住，離開後從原處繼續
+                        self._note(t, stop, "驗證暫停")
+                        while extractor.pause.is_set() and not stop.wait(0.2):
+                            pass
+                        self._note(t, stop, "驗證中")
+                    if stop.is_set():
+                        raise Stopped
+                    t.v_pct = min(100, f.tell() * 100 // t.size)
+                return verify(f, t.key, check)
+        finally:
+            t.checking = False
+            self.turns.leave(ticket)

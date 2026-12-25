@@ -27,7 +27,7 @@ def window(tmp_path):
     yield w
     w.quitting = True
     w.close()
-    for x in QApplication.topLevelWidgets():
+    for x in [x for x in QApplication.topLevelWidgets() if not x.inherits("QListView")]:     # 輸入建議的清單由輸入框自己刪除
         x.deleteLater()                 # 留著的視窗會拖慢後面的測試
     QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
@@ -202,3 +202,55 @@ def test_extraction_records_contents(window, tmp_path):
     e.tasks = [t]; e.x_group, e.x_begin, e.x_info, e.x_cfg = [t], time.time(), info, {"after": "keep"}
     e._on_extracted((str(tmp_path), 1))
     assert e.history[t.id][3:] == [str(tmp_path), "用途", {"title": "T", "files": ["資料/內容.txt"], "count": 1}]
+
+
+# ---------- 刪除建議 ----------
+def cross(view, row):
+    from PySide6.QtCore import QPoint
+    r = view.visualRect(view.model().index(row, 0))
+    return QPoint(view.viewport().width() - 8, r.center().y())
+
+
+def test_remove_one_suggestion(window):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    e = window.engine
+    e.tasks = [task("a.zip"), task("b.zip"), task("c.zip")]
+    for t, m in zip(e.tasks, ("test only", "test only2", "客戶 A")):
+        t.memo = m
+    d = window.open_adder()
+    d.purpose.setFocus()
+    QTest.keyClicks(d.purpose, "test")
+    v = d.hints.popup()
+    rows = lambda: [v.model().index(i, 0).data() for i in range(v.model().rowCount())]
+    assert v.isVisible() and sorted(rows()) == ["test only", "test only2"]
+    first = rows()[0]
+    QTest.mouseClick(v.viewport(), Qt.LeftButton, pos=cross(v, 0))
+    assert v.isVisible() and len(rows()) == 1 and first not in rows() and d.purpose.text() == "test"        # 沒有被當成選了它
+    v.setCurrentIndex(v.model().index(0, 0))
+    QTest.keyClick(v, Qt.Key_Delete)
+    assert not v.isVisible() and e.purposes() == ["客戶 A"]
+    assert [t.memo for t in e.tasks] == ["test only", "test only2", "客戶 A"]                                 # 寫在檔案上的不變
+    d.hints.show_all()
+    assert rows() == ["客戶 A"]
+    QTest.mouseClick(v.viewport(), Qt.LeftButton, pos=v.visualRect(v.model().index(0, 0)).center())
+    assert d.purpose.text() == "客戶 A"                                                                       # 按文字仍然是選它
+    again = M.MainWindow(E.Engine(), window.settings); again.timer.stop()
+    assert again.engine.unwanted == {"test only", "test only2"}                                             # 重開後仍然記得
+    window.set_memo(e.tasks[2:], "test only")
+    assert "test only" in e.purposes()                                                                      # 又輸入了，重新建議
+
+
+def test_clear_all_suggestions(window, monkeypatch):
+    e = window.engine
+    e.tasks = [task("a.zip"), task("b.zip")]
+    e.tasks[0].memo, e.tasks[1].memo = "甲", "乙"
+    d = M.OptionsDialog(window, window.settings, window.vault)
+    monkeypatch.setattr(M.QMessageBox, "exec", lambda b: 0)
+    monkeypatch.setattr(M.QMessageBox, "clickedButton", lambda b: next(x for x in b.buttons() if x.text() == name[0]))
+    name = ["取消"]
+    d.b_purposes.click()
+    assert len(e.purposes()) == 2
+    name[0] = "清除"
+    d.b_purposes.click()
+    assert e.purposes() == [] and not d.b_purposes.isEnabled() and e.tasks[0].memo == "甲"

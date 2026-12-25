@@ -6,6 +6,7 @@
 """
 import ctypes
 import hashlib
+import json
 import os
 import queue
 import re
@@ -305,18 +306,28 @@ def _freeze(p, on):
         return False
 
 
+MOST_TEXT = 64 * 1024**2        # 外部程式的輸出最多留多少；大約是十幾萬個檔案的清單
+
+
 def _run(args, stop, progress=None, quiet=False):
     """執行並回傳 (結束代碼, 輸出文字)。輸出由另一條執行緒讀取，沒有輸出時也能立即取消。"""
     p = _popen(args, quiet)
-    q = queue.Queue()
+    q, over = queue.Queue(64), threading.Event()      # 有上限：外部程式輸出太快時讓它等，不要一直占用記憶體
+
+    def put(x):
+        while not over.is_set():
+            try:
+                return q.put(x, timeout=0.2)
+            except queue.Full:
+                pass
 
     def read():
         try:
-            while chunk := p.stdout.read1(65536):
-                q.put(chunk)
+            while (chunk := p.stdout.read1(65536)) and not over.is_set():
+                put(chunk)
         except (OSError, ValueError):           # 取消時管線可能先關閉
             pass
-        q.put(None)
+        put(None)
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
     out, frozen = bytearray(), False
@@ -343,6 +354,10 @@ def _run(args, stop, progress=None, quiet=False):
             if progress and (hit := re.findall(rb"(\d{1,3})%", chunk)):
                 progress(min(100, int(hit[-1])))
                 del out[:-200000]
+            if len(out) > MOST_TEXT:
+                if not progress:                # 清單不完整就不能確認安全，寧可不解
+                    raise ExtractError("broken", tr("壓縮檔裡的檔案太多，無法確認內容，沒有解壓縮"))
+                del out[:-200000]
         while p.poll() is None:                 # 視窗版 WinRAR 沒有輸出，要等它結束
             obey()
             if stop.wait(0.1):
@@ -353,6 +368,7 @@ def _run(args, stop, progress=None, quiet=False):
             text = out.decode("oem" if os.name == "nt" else "utf-8", "replace")
         return p.returncode, text
     finally:
+        over.set()
         if p.poll() is None:
             p.kill()
             p.wait()
@@ -415,6 +431,30 @@ def _safe(name):
 
 STAGE = re.compile(r"\.解壓縮中-[0-9a-f]{8}")
 stages = set()                                  # 這次開啟後建立的暫存資料夾，清理時不能碰
+journal = None                                  # 記錄暫存資料夾完整路徑的檔案，由 Engine 設定；None 表示不記錄
+_book = threading.Lock()
+
+
+def _noted():
+    try:
+        rows = json.loads(Path(journal).read_text(encoding="utf-8"))
+        return [x for x in rows if isinstance(x, str)] if isinstance(rows, list) else []
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _note(path, on):
+    """建立前先記下來，刪除後才劃掉：下次開啟只清這裡有的，不會只看名稱就刪除別人的資料夾。"""
+    if not journal:
+        return
+    with _book:
+        rows = [x for x in _noted() if x != str(path)] + ([str(path)] if on else [])
+        try:
+            tmp = Path(journal).with_suffix(".tmp")
+            tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, journal)
+        except OSError as e:
+            log.error("note stage", e)          # 記不下來只是之後不會自動清掉
 
 
 def _force(func, path, _):
@@ -426,21 +466,34 @@ def _force(func, path, _):
         pass
 
 
-def sweep(parents):
-    """清掉上次沒有正常結束而留下的「.解壓縮中-」資料夾；回傳清掉幾個。
+def _wipe(path):
+    """刪除自己建立的暫存資料夾，包括唯讀的檔案；回傳是不是已經沒有了。"""
+    if os.path.lexists(long_path(path)):
+        shutil.rmtree(long_path(path), onerror=_force)
+    return not os.path.lexists(long_path(path))
 
-    裡面只有解到一半的檔案，壓縮檔還在。只看 parents 這幾個資料夾的第一層，名稱要完全符合，連結不處理。
-    """
+
+def unfinished():
+    """上次沒有正常結束而留下的暫存資料夾：只算自己記錄過，名稱也符合的。"""
+    return [p for x in _noted() if STAGE.fullmatch((p := Path(x)).name) and p.name not in stages]
+
+
+def sweep(paths):
+    """清掉 unfinished 找到的資料夾；回傳清掉幾個。裡面只有解到一半的檔案，壓縮檔還在。連結不處理。"""
     n = 0
-    for parent in parents:
-        try:
-            with os.scandir(long_path(parent)) as items:
-                old = [x.path for x in items if STAGE.fullmatch(x.name) and x.name not in stages and not _is_link(x.path) and x.is_dir(follow_symlinks=False)]
-        except OSError:
-            continue                            # 資料夾已不存在，或磁碟沒有接上
-        for path in old:
-            shutil.rmtree(path, onerror=_force)
-            n += not os.path.lexists(path)
+    for path in paths:
+        real = long_path(path)
+        if os.path.lexists(real):
+            if _is_link(real) or not os.path.isdir(real):
+                _note(path, False)
+                continue
+            shutil.rmtree(real, onerror=_force)
+            if os.path.lexists(real):
+                continue                        # 還刪不掉，下次再試
+            n += 1
+        elif not os.path.isdir(long_path(path.parent)):
+            continue                            # 磁碟沒有接上，留著下次再清
+        _note(path, False)
     return n
 
 
@@ -475,6 +528,8 @@ def _inspect(tool, kind, first, pw, stop):
         if SINGLE.match(Path(first).name) and first.lower().endswith(".zip"):
             try:
                 with zipfile.ZipFile(first) as z:
+                    if any(stat.S_ISLNK(i.external_attr >> 16) for i in z.infolist()):
+                        raise ExtractError("broken", tr("壓縮檔包含連結，為了安全已停止解壓縮"))
                     return z.namelist(), sum(i.file_size for i in z.infolist()), None
             except (zipfile.BadZipFile, NotImplementedError, OSError):
                 pass
@@ -727,7 +782,7 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
     reserve：磁碟要保留多少位元組不使用
     level：解壓縮強度 quiet（安靜）／normal（一般）／full（全速）
     flat：直接解到 dest_parent，不另外建立同名資料夾；clash 改為逐一套用在同名的檔案和資料夾
-    info：傳入 guard（目的地裡屬於其他任務的名稱，小寫，不能覆蓋）；解完後寫入 own（結果沒有併入原有的資料夾）、files（見 files_in）
+    info：傳入 guard（函式，回傳目的地裡屬於其他任務的名稱，小寫，不能覆蓋）；解完後寫入 own（結果沒有併入原有的資料夾）、files（見 files_in）
           和 instead（改用了哪一種程式，沒有改就沒有）
     """
     first = Path(volumes[0])
@@ -740,8 +795,8 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
     info = {} if info is None else info
     if not mine or Path(tool).parent != Path(mine[0]).parent:
         info["instead"] = kind                  # 沒有用使用者選的那個程式
-    guard = info.get("guard", set())
-    if clash == "overwrite" and not flat and dest.name.lower() in guard:
+    guard = info.get("guard", set)              # 函式：放到正式位置前要再問一次，解壓縮途中可能有新加入的任務
+    if clash == "overwrite" and not flat and dest.name.lower() in guard():
         clash = "rename"                        # 那個資料夾裡有其他任務的檔案
     if not flat and os.path.lexists(long_path(dest)):
         if clash == "skip":
@@ -754,6 +809,7 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
     tag = uuid.uuid4().hex[:8]
     stage, links = dest_parent / f".解壓縮中-{tag}", first.parent / f".分割檔-{tag}"
     stages.add(stage.name)
+    _note(stage, True)
     try:
         if len({Path(v).parent for v in volumes}) > 1:      # 分割檔在不同資料夾：用硬連結集中，不占空間
             os.mkdir(long_path(links))
@@ -772,6 +828,8 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
             if seen is None:
                 continue
             names, size, count = seen
+            if names is not None and not names:
+                raise ExtractError("broken", tr("壓縮檔是空的"))
             if not names:
                 raise ExtractError("tool", tr("無法列出壓縮檔的內容，為了安全沒有解壓縮。請改用 7-Zip"))
             if bad := next((n for n in names if not _safe(n)), None):
@@ -785,7 +843,7 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
             if need + reserve > free:
                 gb = 1024**3
                 raise ExtractError("space", tr("解壓縮需要 {0:.2f} GB，磁碟可用 {1:.2f} GB（保留 {3} GB），還差 {2:.2f} GB", need / gb, free / gb, (need + reserve - free) / gb, reserve // gb), need)
-            shutil.rmtree(long_path(stage), ignore_errors=True)
+            _wipe(stage)
             os.mkdir(long_path(stage))
             if kind == WINRAR:                  # -ibck 在背景執行，-inul 不顯示錯誤視窗，-p- 不詢問密碼
                 args = [tool, "x", "-ibck", "-inul", "-y", "-cfg-", *_limit(kind, level), "-p" + pw if pw else "-p-", "--",
@@ -805,20 +863,28 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
             if not top:
                 raise ExtractError("broken", tr("壓縮檔是空的"))
             mark_from_web(long_path(stage))
+            # 先確認用到幾個分割檔，這一步還可以取消；之後開始放到正式位置就一定做完，不會放好了卻當成取消
+            used = _used(kind, count, volumes, text, _arg(first), pw, stop)
+            if stop.is_set():
+                raise Cancelled
             src, backup = long_path(stage), dest_parent / f".備份-{tag}"
             info["own"], info["files"] = True, files_in(names)
             if flat:
-                dest = _spread(src, dest_parent, clash, backup, guard | {Path(v).name.lower() for v in volumes}, info)
-                return str(dest), _used(kind, count, volumes, text, _arg(first), pw, stop)
+                dest = _spread(src, dest_parent, clash, backup, guard() | {Path(v).name.lower() for v in volumes}, info)
+                return str(dest), used
             if len(top) == 1 and top[0].is_dir(follow_symlinks=False) and top[0].name.lower() == stem_of(Path(volumes[0]).name).lower():
                 src = top[0].path               # 避免 A\\A\\ 這種重複的資料夾
+            if clash == "overwrite" and dest.name.lower() in guard():
+                clash = "rename"
             dest = _place(src, dest, clash, backup, stem_of(Path(volumes[0]).name), info)
-            return str(dest), _used(kind, count, volumes, text, _arg(first), pw, stop)
+            return str(dest), used
         if crc and tried == [""]:
             raise ExtractError("broken", tr("解壓縮失敗，檔案可能損壞，或需要密碼"))
         raise ExtractError("password", tr("解壓縮密碼錯誤，或檔案損壞") if crc else tr("解壓縮密碼錯誤") if any(passwords) else tr("這個壓縮檔需要密碼"))
     except OSError as e:
         raise ExtractError("space" if e.errno == 28 else "broken", tr("無法寫入檔案：{0}", e.strerror or e)) from e
     finally:
-        shutil.rmtree(long_path(stage), ignore_errors=True)
-        shutil.rmtree(long_path(links), ignore_errors=True)
+        if _wipe(stage):
+            _note(stage, False)
+            stages.discard(stage.name)
+        _wipe(links)

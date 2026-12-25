@@ -188,7 +188,7 @@ This is normal. Files from the internet are marked so that you can check the sou
 
 1. In "Options", check that "Extract archives after downloading" is selected.
 2. Check that the line under "Program" says "Ready". If not, click "Install 7-Zip", or install [7-Zip](https://www.7-zip.org/) yourself and click "Find".
-3. Check whether the strip above the list says "extraction paused". You turned this on in Options; it continues some time after you leave the computer. The time can be chosen on the right of that strip.
+3. Check whether the strip above the list says "extraction and verification paused". You turned this on in Options; it continues some time after you leave the computer. The time can be chosen on the right of that strip.
 4. If "Extract automatically" is set to "Only those with a password filled in", other archives are left alone.
 5. Right-click the file and choose "Extract now".
 
@@ -302,6 +302,12 @@ Open "Startup apps" in Task Manager and check that BeeGet is not disabled. Work 
 
 Don't delete `.part` files. Partial downloads continue from them after you add the links again.
 
+### There are `.part` files in the folder
+
+These are files still being downloaded; they are renamed after verification. Windows may not update their date and size right away, so they can look stuck. Search for the name under "Active" first, and keep the file if it is there.
+
+To remove ones you no longer need, use "Tools → Clean up leftover files". It lists only files that are no longer in the list.
+
 ### "The list file is in use by another program"
 
 Antivirus or cloud sync is temporarily locking `tasks.json`. Your files are added back automatically once it can be read, so keep BeeGet open. If it does not recover, make sure the program folder is not inside a synced folder.
@@ -318,9 +324,15 @@ Only the same Windows account on the original computer can read them. Enter them
 
 Open Options and click "Restore defaults" at the bottom. Your download list, passwords and history are not affected.
 
+### "Verifying" or "Waiting to verify" takes a long time
+
+After a download, BeeGet reads the whole file once to make sure it is not damaged, and shows the percentage. Large files on slow disks take longer; a 20 GB file on an external disk can take several minutes.
+
+Only one file is verified or extracted at a time on the same disk, because taking turns is faster than doing both at once. If you exit or pause while a file is being verified, it is not downloaded again, but verification starts over.
+
 ### A blue bar stays above the list
 
-This is the countdown for "While I use the PC". It means slower downloads or paused extraction is turned on. Things go back to normal after you have been away for the time chosen on the right of the bar. To turn it off, clear the boxes in "Options → Advanced → Schedule and speed".
+This is the countdown for "While I use the PC". It means slower downloads or paused extraction and verification is turned on. Things go back to normal after you have been away for the time chosen on the right of the bar. To turn it off, clear the boxes in "Options → Advanced → Schedule and speed".
 
 ### No sound is played
 

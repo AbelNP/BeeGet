@@ -62,6 +62,8 @@ def run(action):
             return _shutdown_exe("/s", "/t", "0")
         if action == "hibernate":
             return _shutdown_exe("/h")
+        if action != "sleep":                   # 不認得的動作不要當成睡眠
+            return False
         _enable_privilege()
         suspend = ctypes.WinDLL("powrprof").SetSuspendState
         suspend.argtypes, suspend.restype = [ctypes.c_ubyte] * 3, ctypes.c_ubyte

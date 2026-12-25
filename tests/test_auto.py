@@ -35,7 +35,7 @@ def w(tmp_path, monkeypatch):
     M.link_keys.clear()
     yield w
     w.quitting = True; w.close(); X.pause.clear(); M.link_keys.clear()
-    for x in QApplication.topLevelWidgets():
+    for x in [x for x in QApplication.topLevelWidgets() if not x.inherits("QListView")]:     # 輸入建議的清單由輸入框自己刪除
         x.deleteLater()
     QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 

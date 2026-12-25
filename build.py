@@ -60,8 +60,8 @@ def licenses():
         texts = [f for f in metadata.files(name) or [] if ".dist-info" in str(f) and re.match(r"(LICENSE|COPYING)", f.name, re.I)]
         if not texts and name.lower() not in ("pyside6-essentials", "shiboken6"):
             sys.exit(f"No license text found for {name}")
-        for f in texts:
-            (out / f"{name.lower()}.txt").write_bytes(Path(f.locate()).read_bytes())
+        if texts:                               # 有些套件不只一份，合在一起，不要互相蓋掉
+            (out / f"{name.lower()}.txt").write_bytes(b"\n\n".join(Path(f.locate()).read_bytes() for f in texts))
     for f in (Path(sys.base_prefix) / "LICENSE.txt", Path(os.__file__).with_name("LICENSE.txt")):
         if f.is_file():
             shutil.copy2(f, out / "python.txt")

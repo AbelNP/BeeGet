@@ -92,6 +92,7 @@ QAbstractSpinBox QLineEdit, QComboBox QLineEdit, QTableView QLineEdit { border: 
 QTableView QLineEdit { background: @field; }
 QComboBox::drop-down, QDateTimeEdit::drop-down { subcontrol-origin: border; subcontrol-position: center right; width: 24px; border: 0; }
 QComboBox::down-arrow, QDateTimeEdit::down-arrow { image: url(%down%); width: 12px; height: 12px; }
+QLabel#key { background: @card; color: @text; border: 1px solid @edge; border-bottom: 2px solid @edge; border-radius: 5px; padding: 3px 9px; }
 QComboBox QAbstractItemView { background: @card; color: @text; border: 1px solid @edge; outline: 0; selection-background-color: @select; selection-color: @text; }
 QAbstractSpinBox { padding-right: 20px; }
 QAbstractSpinBox::up-button, QAbstractSpinBox::down-button { subcontrol-origin: border; width: 20px; border: 0; background: transparent; }
@@ -130,7 +131,7 @@ def _marks():
         except OSError:
             continue
         files = {name: folder / f"{name}-{look}.png" for name in names}
-        if all([icon(*kind).pixmap(48, 48).save(str(files[name])) or files[name].is_file() for name, kind in names.items()]):
+        if all([icon(*kind).pixmap(48, 48).save(str(files[name])) or files[name].is_file() and files[name].stat().st_size for name, kind in names.items()]):
             return {name: str(f).replace(os.sep, "/") for name, f in files.items()}
     log.event("cannot save the check mark images")
     return {}
@@ -154,6 +155,8 @@ def is_dark(app, mode):
 def apply(app, mode):
     """套用外觀；標題列和系統對話框也一起換。"""
     want = {"dark": Qt.ColorScheme.Dark, "light": Qt.ColorScheme.Light}.get(mode, Qt.ColorScheme.Unknown)
+    if mode in ("dark", "light"):
+        now.update(DARK if mode == "dark" else LIGHT)   # 先換好，下一行發出的通知才不會讓視窗再套用一次
     app.styleHints().setColorScheme(want)
     now.update(DARK if is_dark(app, mode) else LIGHT)
     made.clear()
@@ -169,12 +172,12 @@ def apply(app, mode):
         pal.setColor(QPalette.Disabled, role, QColor(now["off"]))
     app.setPalette(pal)
     css, marks = QSS, _marks()
+    for name in sorted(now, key=len, reverse=True):     # 長的先換，避免 @mark 吃掉 @markedge。要在填入路徑之前，使用者名稱可能有 @
+        css = css.replace("@" + name, now[name])
     for name, path in marks.items():
         css = css.replace(f"url(%{name}%)", f'url("{path}")')
     if not marks:                       # 沒有圖檔：拿掉這些規則，勾選和箭頭由 Qt 自己畫
         css = re.sub(r"^Q(CheckBox|TreeView)::indicator.*$|^.*url\(%.*$", "", css, flags=re.M)
-    for name in sorted(now, key=len, reverse=True):     # 長的先換，避免 @mark 吃掉 @markedge
-        css = css.replace("@" + name, now[name])
     app.setStyleSheet(css)
 
 

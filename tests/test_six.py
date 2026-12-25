@@ -49,7 +49,7 @@ def test_restore_defaults(window, monkeypatch, tmp_path):  # noqa: F811
         monkeypatch.setattr(M.OptionsDialog, "exec", lambda d: (d.b_reset.click(), M.QDialog.Rejected)[1]); window.options()
         assert (window.jobs.value() == 3) is done
     assert not s.contains("theme") and not s.contains("auto") and s.value("draft") == "keep" and not window.hidden and window.view.columnWidth(1) == window.WIDTHS[1]
-    assert not any(c.isChecked() for c, *_ in window.extras.values()) and window.rule() == (5, False)
+    assert [k for k, (c, *_) in window.extras.items() if c.isChecked()] == ["stats"] and window.rule() == (5, False)
     assert len(window.engine.tasks) == 1 and window.vault.archive == {A: "pw"}                          # 清單和密碼還在
 
 
@@ -124,4 +124,4 @@ def test_wrong_password_is_found_while_downloading(window, monkeypatch, rars, tm
     monkeypatch.setattr(M, "ask_secret", lambda *a: "pw 1"); window.fix_password(); assert t.pw_bad == "" and window.vault.unzip[t.id] == "pw 1"
     e.early_passwords(); spin(lambda: t.pw_bad); assert t.pw_bad == "ok" and len(said) == 2; window.on_second(); assert not window.s_pw.text()
     t.pw_bad = ""; window.vault.unzip.clear(); window.vault.archive.clear(); window.vault.common = ["x", "pw 1"]; e.early_passwords(); spin(lambda: t.pw_bad); assert t.pw_bad == "ok"     # 常用密碼也會試
-    t.pw_bad = ""; t.part.unlink(); e.early_passwords(); spin(lambda: t.pw_bad); assert t.pw_bad == "ok" and not e.pw_busy          # 讀不到就不判斷，不能誤報
+    t.pw_bad = ""; t.part.unlink(); spin(lambda: e.early_passwords() or t.pw_bad); assert t.pw_bad == "ok" and not e.pw_busy          # 讀不到就不判斷，不能誤報

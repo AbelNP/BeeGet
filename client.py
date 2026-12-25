@@ -154,24 +154,28 @@ class Client:
     def files(self, xh, password=None):
         """回傳 (檔案清單, 存取代碼)。每個檔案：handle, key, size, time, dirs（資料夾名稱）, name。"""
         def named(n):
-            return isinstance(n["h"], str) and bool(HANDLE.fullmatch(n["h"]))
+            return isinstance(n, dict) and isinstance(n.get("h"), str) and bool(HANDLE.fullmatch(n["h"])) and n.get("t") in (0, 1)
 
         def usable(n):
-            return (isinstance(n["s"], int) and n["s"] >= 0 and len(n["k"]) == 8
-                    and all(isinstance(x, int) and 0 <= x < 2**32 for x in n["k"]) and named(n))
+            s, k = n.get("s"), n.get("k")
+            return (type(s) is int and s >= 0 and isinstance(k, (list, tuple)) and len(k) == 8
+                    and all(type(x) is int and 0 <= x < 2**32 for x in k))
 
-        def valid(r):
-            files = [n for n in r[0] if n["t"] == 0]    # 個別檔案損壞可以略過，全部不能用才算改版
-            return (all(isinstance(n["h"], str) and n["t"] in (0, 1) for n in r[0]) and bool(r[0])
-                    and (not files or any(usable(n) and n["name"] for n in files)))
+        def valid(r):                                   # 逐筆檢查：個別檔案損壞可以略過，全部不能用才算改版
+            good = [n for n in r[0] if named(n)]
+            files = [n for n in good if n["t"] == 0]
+            return bool(good) and (not files or any(usable(n) and n.get("name") for n in files))
         nodes, token = self._call("讀取檔案清單", lambda: self.api.fetch_transfer(xh, password=password), valid)
-        nodes = [n for n in nodes if named(n)]
-        names = {n["h"]: n["name"] or n["h"] for n in nodes}
+        nodes = [{**n, "p": p if isinstance(p := n.get("p"), str) else ""} for n in nodes if named(n)]
+        names = {n["h"]: x if isinstance(x := n.get("name"), str) and x else n["h"] for n in nodes}
         root = next((n["h"] for n in nodes if n["t"] == 1 and not n["p"]), None)
         # 資料夾名稱可能含有斜線，先用代碼組路徑，再換回名稱
         paths = compute_folder_paths([{**n, "name": n["h"]} for n in nodes], root) if root else {}
-        return [{"handle": n["h"], "key": list(n["k"]), "size": n["s"], "time": n["ts"], "name": names[n["h"]],
-                 "dirs": [names[h] for h in paths.get(n["p"], "").split("/") if h]} for n in nodes if n["t"] == 0 and usable(n)], token
+        files = [n for n in nodes if n["t"] == 0]
+        if bad := sum(not usable(n) for n in files):
+            self.journal.add("讀取檔案清單", None, tr("略過 {0} 個損壞的項目", bad))
+        return [{"handle": n["h"], "key": list(n["k"]), "size": n["s"], "time": n.get("ts"), "name": names[n["h"]],
+                 "dirs": [names[h] for h in paths.get(n["p"], "").split("/") if h]} for n in files if usable(n)], token
 
     def info(self, xh):
         """標題、寄件人的留言與可能的到期時間；這些是附加資訊，拿不到不影響下載。"""

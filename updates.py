@@ -16,6 +16,8 @@ def number(text):
 
 def newer(current, transport=None):
     """有新版時回傳版本文字，已是最新回傳空字串；連不上時丟出 httpx.HTTPError。"""
+    if not REPO and transport is None:
+        return ""
     with httpx.Client(timeout=15, follow_redirects=True, transport=transport) as http:
         r = http.get(f"https://api.github.com/repos/{REPO}/releases/latest", headers={"Accept": "application/vnd.github+json"})
     if r.status_code == 404:        # 還沒有發佈任何版本

@@ -248,9 +248,9 @@ def test_memo_dialog(window, monkeypatch):
     pick(window, "a1")
 
     def run(d):
-        d.setTextValue("  第一行\n第二行 " + "x" * 200)
+        d.edit.setMaxLength(1000); d.edit.setText("  第一行 　第二行 " + "x" * 200)
         return M.QDialog.Accepted
-    monkeypatch.setattr(M.QInputDialog, "exec", run)
+    monkeypatch.setattr(M.PurposeDialog, "exec", run)
     window.a_memo.trigger()
     memo = window.engine.tasks[0].memo
     assert memo.startswith("第一行 第二行 x") and len(memo) == 100

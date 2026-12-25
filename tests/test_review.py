@@ -1,210 +1,147 @@
-# -*- coding: utf-8 -*-
-"""自我審查發現的問題：資料檔被鎖住或損壞、覆蓋與刪除的範圍、來自網路標記。"""
-import json
+"""審閱報告（2026-12-26）確認的問題，不能再出現。"""
+import sys
 import threading
-import time
-from pathlib import Path
+import zipfile
 
 import pytest
 
+import client as C
 import engine as E
 import extractor as X
-import main as M
-import store
-import vault
-from test_core import TOOL, make, needs_7z
-from test_tools import answer, bin, finished  # noqa: F401
-from test_ui import window  # noqa: F401
+from test_ui import fill, window  # noqa: F401
 
 
-@pytest.fixture
-def locked(monkeypatch):
-    """讓指定檔名的檔案暫時讀不到；times 次之後恢復。"""
-    left = {}
-    real = Path.read_bytes
-
-    def read(self):
-        if left.get(self.name, 0) > 0:
-            left[self.name] -= 1
-            raise PermissionError(13, "locked")
-        return real(self)
-    monkeypatch.setattr(Path, "read_bytes", read)
-    monkeypatch.setattr(store.time, "sleep", lambda s: None)
-    return left
+def node(h, name, t=0, **k):
+    return {"h": h, "t": t, "p": "ROOT0000", "name": name, "s": 5, "k": [1] * 8, "ts": 1700000000, **k}
 
 
-TODAY = f"{E.date.today()}"
+class Api:
+    def __init__(self, nodes, title="T"):
+        self.nodes, self.title = nodes, title
+
+    def fetch_transfer(self, xh, password=None):
+        return self.nodes, None
+
+    def fetch_transfer_info(self, xh):
+        return {"title": self.title}
+
+    def close(self):
+        pass
 
 
-@pytest.mark.parametrize("times", [1, 5, 6])        # 一下子就好、開啟時一直讀不到、第一次存檔時還是讀不到
-def test_locked_files_are_never_replaced(tmp_path, locked, times):
-    (tmp_path / "history.json").write_text(json.dumps({"a:b": ["舊", 5, 1700000000, "p"]}), encoding="utf-8")
-    (tmp_path / "stats.json").write_text(json.dumps({"2025-01-01": [900, 9000], TODAY: [1, 10, 2.0, 50, 100]}), encoding="utf-8")
-    locked.update({"history.json": times, "stats.json": times})
-    e = E.Engine(tmp_path / "tasks.json")
-    for i in range(3):
-        e.history[f"x:{i}"] = ["新", 1, int(time.time()), "q"]
-        e.save_history()
-        e.count(5)
-    e.shutdown()
-    again = E.Engine(tmp_path / "tasks.json")
-    assert set(again.history) == {"a:b", "x:0", "x:1", "x:2"}
-    assert again.stats["2025-01-01"][:2] == [900, 9000] and again.stats[TODAY] == [4, 25, 2.0, 50, 100]
-    again.shutdown()
+ROOT = {"h": "ROOT0000", "t": 1, "p": "", "name": "root"}
 
 
-def test_damaged_history_is_kept(tmp_path):
-    (tmp_path / "history.json").write_text('{"a:b": ["x", 5,', encoding="utf-8")
-    e = E.Engine(tmp_path / "tasks.json")
-    e.history["x:y"] = ["新", 1, 1, "q"]; e.save_history(); e.shutdown()
-    kept, = tmp_path.glob("history.bad-*.json")
-    assert '"a:b"' in kept.read_text(encoding="utf-8")
-
-
-def test_only_a_few_damaged_copies_are_kept(tmp_path, monkeypatch):
-    f = tmp_path / "history.json"; f.write_text("壞", encoding="utf-8")
-    for i in range(8):
-        monkeypatch.setattr(store.time, "strftime", lambda fmt, i=i: f"2026010{i}-000000")
-        store.set_aside(f)
-    assert [p.stem[-8] for p in sorted(tmp_path.glob("history.bad-*"))] == list("34567")
-
-
-@pytest.fixture
-def plain(monkeypatch):
-    monkeypatch.setattr(vault, "protect", lambda b: b)
-    monkeypatch.setattr(vault, "unprotect", lambda b: None if b.startswith(b"other") else b)
-
-
-@pytest.mark.parametrize("times", [1, 5, 6])
-def test_locked_passwords_survive(tmp_path, locked, plain, times):
-    f = tmp_path / "passwords.dat"
-    v = vault.Vault(f); v.common, v.archive = ["常用"], {"L1": "p1", "L2": "p2"}; v.save()
-    locked["passwords.dat"] = times
-    v = vault.Vault(f)
-    v.archive["L2"] = "新的"
-    v.save(); v.save()
-    v = vault.Vault(f)
-    assert v.common == ["常用"] and v.archive == {"L1": "p1", "L2": "新的"}
-
-
-def test_clearing_passwords_really_clears(tmp_path, locked, plain):
-    f = tmp_path / "passwords.dat"
-    v = vault.Vault(f); v.archive = {"L1": "p1"}; v.save()
-    (tmp_path / "passwords.bad-20260101-000000.dat").write_bytes(b"x")
-    locked["passwords.dat"] = 5
-    v = vault.Vault(f)
-    v.forget()
-    assert not list(tmp_path.glob("passwords*"))        # 讀不到時要求清除，也不能把舊密碼救回來
-
-
-def test_unreadable_passwords_are_kept(tmp_path, plain, monkeypatch):
-    f = tmp_path / "passwords.dat"; f.write_bytes(b"other account")
-    v = vault.Vault(None)
-    v.path = f                                      # 先建好路徑再假裝是 Windows，pathlib 才不會換成 Windows 的路徑
-    monkeypatch.setattr(vault.log, "error", lambda *a: None)
-    monkeypatch.setattr(vault.os, "name", "nt")
-    v._load()
-    monkeypatch.undo()
-    assert v.unreadable
-    kept, = tmp_path.glob("passwords.bad-*.dat")
-    assert kept.read_bytes() == b"other account"
-
-
-# ---------- 覆蓋與刪除 ----------
-@needs_7z
-@pytest.mark.parametrize("flat", [False, True])
-@pytest.mark.parametrize("clash, there, own", [("rename", True, True), ("overwrite", True, False), ("overwrite", False, True)])
-def test_merged_output_is_not_ours(tmp_path, flat, clash, there, own):
-    make(tmp_path, "a.7z")
-    out = tmp_path / "out"; out.mkdir()
-    if there:
-        if flat:
-            (out / "說明.txt").write_text("我的", encoding="utf-8")
-        else:
-            (out / "a").mkdir()
-    info = {}
-    X.extract(TOOL, [tmp_path / "a.7z"], out, [], clash, threading.Event(), flat=flat, info=info)
-    assert info["own"] is (own and not flat)        # 解到同一層時回傳的是共用的資料夾，不能整個刪除
-
-
-@needs_7z
-@pytest.mark.parametrize("flat", [False, True])
-def test_overwrite_spares_other_downloads(tmp_path, flat):
-    make(tmp_path, "a.7z")
-    mine = tmp_path / "說明.txt" if flat else tmp_path / "a" / "說明.txt"
-    mine.parent.mkdir(exist_ok=True); mine.write_text("另一個下載", encoding="utf-8")
-    dest, _ = X.extract(TOOL, [tmp_path / "a.7z"], tmp_path, [], "overwrite", threading.Event(), flat=flat, info={"guard": {"說明.txt" if flat else "a"}})
-    assert mine.read_text(encoding="utf-8") == "另一個下載"
-    assert (tmp_path / "說明 (2).txt" if flat else tmp_path / "a (2)" / "說明.txt").exists()
-
-
-def test_neighbours(window, tmp_path):
-    a, b, c = finished(window, tmp_path, "a1 b1 c1")
-    b.parts, c.folder = ["T", "子", "x.zip"], str(tmp_path / "別處")
-    a.parts = ["T", "a.zip"]
-    assert {n for n in window.engine._neighbours([a]) if not n.endswith(".part")} == {"子"}
-
-
-def test_erase_checks_again_after_the_question(window, tmp_path, monkeypatch, bin):
-    a, b = finished(window, tmp_path, "a1 b1")
-    told = []
-    monkeypatch.setattr(M.QMessageBox, "warning", lambda *x: told.append(x[2]))
-
-    def run(box):
-        a.x = "run"                                 # 對話框開著時開始解壓縮
-        box.clickedButton = lambda: next(x for x in box.buttons() if x.text() == "移除並刪除")
-    monkeypatch.setattr(M.QMessageBox, "exec", run)
-    window.view.selectAll(); window.erase()
-    assert bin == [b.path] and window.engine.tasks == [a] and "正在解壓縮" in told[0]
-
-
-def test_undo_does_not_bring_back_trashed_files(window, tmp_path, monkeypatch, bin):
-    a, b = finished(window, tmp_path, "a1 b1")
-    b.state = E.PAUSE; b.part.write_text("x")
-    window.tree.setCurrentItem(window.tree.topLevelItem(0))
-    window.model.search("t"); window.engine.changed.emit()
-    answer(monkeypatch, "移除並刪除")
-    window.view.selectAll(); window.erase()
-    assert "資源回收筒" in window.s_undo.text() and "復原" in window.s_undo.text()
-    window.undo()
-    assert window.engine.tasks == [b]               # 只復原還沒下載完的
-    window.model.search(""); a2, = finished(window, tmp_path, "a1")
-    window.view.selectRow(0); window.erase()
-    assert "復原" not in window.s_undo.text() and not window.removed
-    window.undo_until = 0; window.on_second()
-    assert not window.s_undo.text()
-
-
-# ---------- 來自網路標記 ----------
-def test_mark_from_web(tmp_path, monkeypatch):
-    (tmp_path / "子").mkdir()
-    for n in ("a.EXE", "b.txt", "子/c.docm", "子/d.jpg"):
-        (tmp_path / n).write_text("x")
-    done = []
-    X.mark_from_web(str(tmp_path))                  # 不是 Windows 時什麼都不做
-    monkeypatch.setattr(X, "_write_zone", lambda p: done.append(p.replace("\\", "/").rsplit("/", 1)[-1]) or (_ for _ in ()).throw(OSError("FAT 不支援")))
-    monkeypatch.setattr(X.os, "name", "nt")
+def listed(nodes, tmp_path, title="T"):
+    e = E.Engine(api=Api([ROOT, *nodes], title)); e.timer.stop()
     try:
-        X.mark_from_web(str(tmp_path))
-        X.mark_from_web(str(tmp_path), ["b.txt"])
+        return e._list("https://transfer.it/t/" + "a" * 12, "", None, str(tmp_path))
     finally:
-        monkeypatch.undo()
-    assert sorted(done) == ["a.EXE", "b.txt", "c.docm"]
+        e.shutdown()
 
 
-def test_risky_types_are_confirmed():
-    assert {".exe", ".chm", ".py", ".msp", ".xll", ".appref-ms", ".inf"} <= X.RISKY and not {".zip", ".mp4", ".pdf", ".docx"} & (X.RISKY | X.MACRO)
+# ---------- BG-004 同一批檔名不能重複 ----------
+def test_names_in_one_link_never_repeat(tmp_path):
+    ts = listed([node("H1111111", "a.txt"), node("H2222222", "a_H3333333.txt"), node("H3333333", "a.txt"), node("H4444444", "A.TXT"), node("H5555555", "a?.txt"), node("H6666666", "a*.txt")], tmp_path)
+    names = [str(t.path).lower() for t in ts]
+    assert len(names) == 6 == len(set(names)), names
 
 
-def test_folder_name_taken_by_a_file(window, tmp_path):
-    from test_ui import named
-    a = named("a", "T", "會議.zip", True, str(tmp_path))        # 直接存成檔案「會議.zip」
-    window.engine.tasks = [a]
-    b = named("b", "會議.zip", "1.mp4", False, str(tmp_path))    # 另一個連結的資料夾也叫「會議.zip」
-    window.separate([b])
-    assert b.parts[0] == "會議.zip (2)"
-    window.engine.tasks = []
-    (tmp_path / "會議.zip").write_text("x")
-    c = named("c", "會議.zip", "1.mp4", False, str(tmp_path))
-    window.separate([c])
-    assert c.parts[0] == "會議.zip (2)" and E.blocked(tmp_path / "會議.zip" / "深" / "x") and not E.blocked(tmp_path / "沒有" / "x")
+# ---------- BG-005 Windows 保留名稱 ----------
+@pytest.mark.parametrize("name", ["CONIN$", "conout$", "COM\u00b9.txt", "LPT\u00b2.txt", "con", "NUL.zip", "com1"])
+def test_reserved_names_are_changed(name):
+    assert E.safe_name(name) == "_" + name and not X._safe(name)
+
+
+# ---------- BG-006 一筆損壞不能影響其他檔案 ----------
+@pytest.mark.parametrize("bad", [
+    {"h": "BAD00000", "t": 0}, node("BAD00000", "x", k=None), node("BAD00000", "x", s="5"), node("BAD00000", "x", k=["1"] * 8), node("BAD00000", "x", t=9),
+    {"t": 0}, "文字", None, node("BAD00000", "x", k=5), node(5, "x")], ids=range(10))
+def test_one_broken_entry_does_not_lose_the_rest(tmp_path, bad):
+    odd = {k: v for k, v in node("OK222222", None, p=None).items() if k != "ts"}        # 沒有名稱和時間的仍然能下載
+    ts = listed([node("OK111111", "good.zip"), bad, odd], tmp_path, title=["不是文字"])
+    assert [t.handle for t in ts] == ["OK111111", "OK222222"]
+
+
+def test_all_broken_is_reported():
+    with pytest.raises(C.ChangedError):
+        C.Client(Api([ROOT, {"h": "BAD00000", "t": 0}])).files("a" * 12)
+
+
+# ---------- BG-003 放到正式位置之後不能變成取消 ----------
+def seven(monkeypatch, tmp_path, on_used):
+    """假的 7-Zip：解出一個檔案；on_used 在確認用到幾個分割檔時執行。"""
+    parts = [tmp_path / f"v.zip.00{i}" for i in (1, 2)]
+    for f in parts:
+        f.write_bytes(b"1")
+    monkeypatch.setattr(X, "resolve_tool", lambda p: ("7z", X.SEVEN))
+    monkeypatch.setattr(X, "choose", lambda tool, name: ("7z", X.SEVEN))
+    monkeypatch.setattr(X, "_inspect", lambda *a: (["a.txt"], 1, 2))
+
+    def run(args, stop, *a, **k):
+        out = next(x[2:] for x in args if x.startswith("-o"))
+        with open(X.os.path.join(out, "a.txt"), "w") as f:
+            f.write("new")
+        return 0, ""
+    monkeypatch.setattr(X, "_run", run)
+    monkeypatch.setattr(X, "_used", lambda *a: on_used() or 2)
+    return [str(f) for f in parts]
+
+
+@pytest.mark.parametrize("clash", ["rename", "overwrite"])
+def test_cancel_leaves_nothing_behind(tmp_path, monkeypatch, clash):
+    stop, dest = threading.Event(), tmp_path / "out"
+    old = dest / "v"; old.mkdir(parents=True); (old / "a.txt").write_text("old")
+    volumes = seven(monkeypatch, tmp_path, stop.set)
+    with pytest.raises(X.Cancelled):
+        X.extract("7z", volumes, dest, [], clash, stop)
+    assert [p.name for p in dest.iterdir()] == ["v"] and (old / "a.txt").read_text() == "old"
+
+
+def test_cancel_after_commit_is_still_success(tmp_path, monkeypatch):
+    stop, place = threading.Event(), X._place
+    volumes = seven(monkeypatch, tmp_path, lambda: None)
+    monkeypatch.setattr(X, "_place", lambda *a, **k: (stop.set(), place(*a, **k))[1])       # 開始放到正式位置時才按停止
+    where, used = X.extract("7z", volumes, tmp_path / "out", [], "rename", stop)
+    assert used == 2 and (tmp_path / "out" / "v" / "a.txt").read_text() == "new" and where.endswith("v")
+
+
+# ---------- BG-008 解壓縮途中新加入的任務也不能被蓋掉 ----------
+def test_guard_is_asked_again_before_placing(tmp_path, monkeypatch):
+    dest, names = tmp_path / "out", set()
+    old = dest / "v"; old.mkdir(parents=True); (old / "a.txt").write_text("別人的", encoding="utf-8")
+    volumes = seven(monkeypatch, tmp_path, lambda: names.add("v"))
+    where, _ = X.extract("7z", volumes, dest, [], "overwrite", threading.Event(), info={"guard": lambda: names})
+    assert (old / "a.txt").read_text(encoding="utf-8") == "別人的" and where.endswith("v (2)")
+
+
+# ---------- BG-007 外部程式的輸出要有上限 ----------
+LOUD = "import sys\nfor _ in range(400): sys.stdout.write('x' * 65536)\n"
+
+
+def test_listing_output_is_limited(monkeypatch):
+    monkeypatch.setattr(X, "MOST_TEXT", 1024**2)
+    with pytest.raises(X.ExtractError, match="太多"):
+        X._run([sys.executable, "-c", LOUD], threading.Event())
+
+
+def test_extract_output_without_percent_is_trimmed(monkeypatch):
+    monkeypatch.setattr(X, "MOST_TEXT", 1024**2)
+    code, text = X._run([sys.executable, "-c", LOUD], threading.Event(), progress=lambda n: None)
+    assert code == 0 and len(text) <= 1024**2
+
+
+def test_loud_program_can_be_cancelled():
+    stop = threading.Event()
+    threading.Timer(0.3, stop.set).start()
+    with pytest.raises(X.Cancelled):
+        X._run([sys.executable, "-c", "import sys\nwhile 1: sys.stdout.write('x' * 65536)"], stop, progress=lambda n: None)
+
+
+# ---------- BG-001 真正解壓縮時有記錄，結束後會劃掉 ----------
+def test_stage_is_recorded_while_extracting(tmp_path, monkeypatch):
+    monkeypatch.setattr(X, "journal", tmp_path / "stages.json")
+    seen = []
+    volumes = seven(monkeypatch, tmp_path, lambda: seen.extend(X._noted()))
+    X.extract("7z", volumes, tmp_path / "out", [], "rename", threading.Event())
+    assert len(seen) == 1 and X.STAGE.fullmatch(X.Path(seen[0]).name) and X._noted() == []

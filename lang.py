@@ -17,7 +17,7 @@ EN = {
     "等待中": "Waiting", "下載中": "Downloading", "已暫停": "Paused", "已完成": "Completed", "失敗": "Failed",
     "解壓縮失敗": "Extraction failed", "解壓密碼錯誤": "Wrong password", "未完成": "Active",
     "等待空間": "Waiting for space", "等待額度": "Waiting for quota", "等待時段": "Outside hours",
-    "等待重試": "Retrying soon", "驗證中": "Verifying", "連結已過期": "Link expired", "連結已失效": "Link unavailable",
+    "等待重試": "Retrying soon", "驗證中": "Verifying", "驗證中 {0}%": "Verifying {0}%", "等待驗證": "Waiting to verify", "驗證暫停": "Verification paused", "正在檢查已解壓縮的壓縮檔…": "Checking extracted archives…", "連結已過期": "Link expired", "連結已失效": "Link unavailable",
     "等其他分割檔": "Needs parts", "等待解壓縮": "Extraction queued", "已解壓縮": "Extracted", "未解壓縮": "Not extracted",
     "解壓縮 {0}%": "Extracting {0}%", "解壓縮中": "Extracting", "定時 {0}": "{0}",
     "{0} 個失敗": "{0} failed", "完成 {0}/{1}": "{0}/{1} done",
@@ -28,6 +28,58 @@ EN = {
     "正在檢查連結　{0} / {1}": "Checking links   {0} / {1}", "停止檢查，已經檢查過的結果會保留": "Stop checking. Results so far are kept",
     "已取消，還有 {0} 個沒有檢查。\n": "Canceled. {0} links were not checked.\n",
     "恢復預設值": "Restore defaults",
+    "其他分類還有 {0} 個符合　<a href=\"#\" style=\"color:{1}\">顯示全部</a>": "{0} more in other categories   <a href=\"#\" style=\"color:{1}\">Show all</a>",
+    "清理沒有用的暫存檔…": "Clean up leftover files…", "清理沒有用的暫存檔": "Clean up leftover files", "正在尋找沒有用的暫存檔…": "Looking for leftover files…",
+    "這些是下載到一半留下的檔案，已經不在清單裡。還在清單裡的不會列出來。\n還想下載的不要勾選：重新加入同一個連結、存到同一個資料夾，就能接著下載。":
+        "These are partly downloaded files that are no longer in the list. Files still in the list are not shown.\nLeave the ones you still want: add the same link again with the same folder to continue.",
+    "最後寫入": "Last written", "已選 {0} 個，共 {1}": "{0} selected, {1}", "共 {0} 個，{1}": "{0} files, {1}",
+    "沒有找到。目前的暫存檔都還在清單裡，會繼續下載。": "Nothing to clean up. Every partly downloaded file is still in the list.",
+    "已把 {0} 個暫存檔移到資源回收筒": "{0} leftover files moved to the Recycle Bin",
+    "壓縮檔裡的檔案太多，無法確認內容，沒有解壓縮": "The archive has too many files to check, so it was not extracted", "略過 {0} 個損壞的項目": "Skipped {0} damaged entries",
+    "「{0}」可能包含巨集，巨集可以執行程式，可能傷害電腦。\n只有確定來源可靠時才開啟，而且不要隨便按「啟用內容」。要開啟嗎？":
+        "“{0}” may contain macros, which can run programs and harm your computer.\nOpen it only if you trust the source, and don’t click “Enable Content” without checking. Open it?",
+    # ---- 狀態的意思
+    "下載好了，正在檢查檔案有沒有損壞。不會用到網路，檔案越大需要越久。": "Downloaded. Checking that the file is not damaged. This does not use the network; larger files take longer.",
+    "下載好了，等其他檔案驗證或解壓縮完就會開始。輪流做比同時做快。": "Downloaded. Starts after other files are verified or extracted. Taking turns is faster than doing both at once.",
+    "你正在用電腦，離開後會從原處繼續。可以在「選項 → 進階設定 → 排程與速度」關閉。": "You are using the PC. Continues from the same point after you leave. Turn this off in Options → Advanced → Schedule and speed.",
+    "網站暫時不讓你下載更多，會自動再試。不想等可以按「開始」。": "The site is not allowing more downloads for now. BeeGet tries again by itself, or click “Start” to try now.",
+    "網站要求放慢，時間到會自動繼續。": "The site asked to slow down. Continues automatically.",
+    "連不到 transfer.it，網路恢復後會自動繼續。": "Cannot reach transfer.it. Continues when the network is back.",
+    "磁碟空間不足，清出空間後會自動繼續。": "Not enough disk space. Continues after you free some up.",
+    "還沒到你設定的下載時段，時間到會自動開始。": "Outside your download hours. Starts automatically.",
+    "正在使用電池，插上電源後會自動繼續。": "Running on battery. Continues when plugged in.",
+    "你選了暫停一段時間，時間到會自動繼續。": "Paused for a while. Continues automatically.",
+    "正在下載。中斷或關閉程式，都可以從中斷處繼續。": "Downloading. If it stops or you exit, it continues from the same point.",
+    "前面的檔案下載完就會開始。想先下載這個，按右鍵選「立即下載」。": "Starts after the files before it. To download it first, right-click and choose “Download now”.",
+    "不會自動開始。選取後按「開始」，會從中斷處繼續。": "Does not start by itself. Select it and click “Start” to continue from the same point.",
+    "這是分割檔，同一套全部下載完才能解壓縮。": "Part of a split archive. Extracted after every part is downloaded.",
+    "同一顆硬碟一次只驗證或解壓縮一個，輪到了就會開始。": "Only one file is verified or extracted at a time on the same disk. Starts when it is its turn.",
+    "正在解壓縮。中途關閉程式，下次要從頭解壓縮；壓縮檔不會壞。": "Extracting. If you exit now, extraction starts over next time; the archive is not damaged.",
+    "解開的檔案在：{0}": "Extracted to: {0}", "時間到會自動開始，程式要保持開啟。": "Starts at the set time. Keep the program open.",
+    "約 {0}": "about {0}", "新": "New",
+    # ---- 做完再結束
+    "正在驗證或解壓縮，要做完再結束嗎？": "Files are being verified or extracted. Finish them before exiting?",
+    "現在結束的話，下次要從頭驗證或解壓縮。下載好的檔案都會保留，不用重新下載。": "If you exit now, verification or extraction starts over next time. Downloaded files are kept and are not downloaded again.",
+    "「做完再結束」：先停止下載，把目前的 {0} 個做完就自動結束。下次開啟後，下載會從中斷處繼續。": "“Finish, then exit” stops downloading, finishes the current {0} and exits by itself. Downloads continue from the same point next time.",
+    "做完再結束": "Finish, then exit", "馬上結束": "Exit now",
+    "做完目前的 {0} 個驗證或解壓縮就會自動結束　<a href=\"#\" style=\"color:{1}\">取消</a>": "Exits after the current {0} finish verifying or extracting   <a href=\"#\" style=\"color:{1}\">Cancel</a>",
+    "之前還有 {0} 個已解壓縮的壓縮檔（{1}），要一起移到資源回收筒嗎？": "You still have {0} extracted archives ({1}) from before. Move them to the Recycle Bin too?", "不用": "No",
+    # ---- 立即下載、右鍵選單
+    "立即下載": "Download now", "馬上開始。同時下載已滿時，排在最後的那一個會先等一下": "Start right away. If all slots are in use, the last one in the list waits",
+    "先讓「立即下載」的檔案下載，之後從中斷處繼續": "Waiting for a “Download now” file. Continues from the same point later",
+    "已排到最前面，可以下載時會先開始": "Moved to the front. Starts first when downloading is possible", "立即下載「{0}」": "Downloading “{0}” now", "立即下載選取的 {0} 個檔案": "Downloading {0} selected files now",
+    "複製檔名": "Copy file name", "已複製檔名": "File name copied", "在瀏覽器開啟連結": "Open link in browser", "會開啟 {0} 個分頁，要繼續嗎？": "This opens {0} tabs. Continue?",
+    # ---- 右下角圖示
+    "下載 {0} 個": "Downloading {0}", "，{0}/s": ", {0}/s", "驗證 {0} 個": "verifying {0}", "解壓縮 {0} 個": "extracting {0}", "等待中，還有 {0} 個檔案": "Waiting, {0} files left",
+    "已暫停，還有 {0} 個檔案": "Paused, {0} files left", "已結束，有失敗的檔案": "Finished with failures",
+    # ---- 快速鍵
+    "快速鍵": "Shortcuts", "下載": "Downloads", "快速鍵一覽": "Shortcut list", "尋找與開啟": "Find and open", "整理清單": "Manage the list", "搜尋清單": "Search the list", "結束搜尋": "Close search", "開啟檔案位置": "Show file",
+    "全選": "Select all", "上移、下移": "Move up, down", "移到最前面、最後面": "Move to top, bottom", "收合、展開一組": "Collapse, expand a group", "從清單移除": "Remove from list", "移除並刪除檔案": "Remove and delete files", "復原移除": "Undo remove",
+    "按「×」就不再建議這段文字。已經寫在檔案上的用途不會變": "Click × to stop suggesting this text. Purposes already written on files do not change",
+    "清除用過的用途": "Clear purpose suggestions", "清除": "Clear",
+    "輸入用途時不再建議以前寫過的文字。已經寫在檔案上的用途不會變": "Stop suggesting text you typed before. Purposes already written on files do not change",
+    "要清除 {0} 個用過的用途嗎？輸入時就不會再建議。": "Clear {0} purpose suggestions? They will no longer appear while you type.",
+    "已經寫在檔案上的用途不會變。以後又輸入同樣的文字，才會再出現。": "Purposes already written on files do not change. A suggestion comes back only if you type the same text again.",
     "完成：{0}": "Finished: {0}", "到期日：{0}": "Expires: {0}",
     "「已完成」依欄位排序，不能拖曳。按標題可以改變順序": "Finished files are sorted by column and can’t be dragged. Click a heading to change the order",
     "刪除已解壓縮的壓縮檔…": "Delete extracted archives…", "刪除已解壓縮的壓縮檔": "Delete extracted archives",
@@ -111,7 +163,7 @@ EN = {
     "已自動加入": "Added automatically",
     "已記住下載密碼。": "Download password noted.",
     "放慢下載": "downloads slowed",
-    "暫停解壓縮": "extraction paused",
+    "暫停解壓縮和驗證": "extraction and verification paused",
     "會用 Windows 內建的 winget 從官方來源下載並安裝，並同意 7-Zip 的授權條款。\nWindows 可能會跳出權限確認，請按「是」。": "Windows Package Manager (winget) will download and install it from the official source, accepting the 7-Zip license.\nWindows may ask for permission. Click Yes.",
     "有 {0} 個已經在清單裡，沒有重複加入。": "{0} already in the list were left out. ",
     
@@ -491,7 +543,7 @@ EN = {
     "這個壓縮檔需要密碼": "This archive needs a password", "無法寫入檔案：{0}": "Cannot write the file: {0}",
     # ---- 重新下載、排序、音效、欄位
     "有人用電腦時：": "While I use the PC:", "放慢下載，上限": "Slow downloads to", "離開電腦": "Back to normal", "後恢復（兩項共用）": "after I leave (applies to both)",
-    "有人用電腦時放慢下載": "Slow downloads while I use the PC", "有人用電腦時暫停解壓縮": "Pause extraction while I use the PC",
+    "有人用電腦時放慢下載": "Slow downloads while I use the PC", "有人用電腦時暫停解壓縮和驗證": "Pause extraction and verification while I use the PC",
     "解壓縮：": "Extraction:",
     "解壓縮成功後": "After extracting",
     "複製連結時：": "When I copy a link:",
@@ -533,7 +585,7 @@ EN = {
     "離開 {0} 分鐘": "Away {0} min",
     "沒有人使用電腦，已恢復正常": "Nobody is using the PC. Back to normal",
     "{0} 後恢復全速": "Full speed in {0}",
-    "{0} 後繼續解壓縮": "Extraction continues in {0}",
+    "{0} 後繼續": "Continues in {0}",
     "偵測到連結": "Link detected",
     "一個檔案完成": "One file finished",
     "全部完成": "Everything finished",
@@ -583,7 +635,7 @@ EN = {
     "還原預設": "Restore defaults",
     " 像素": " px",
     "（視窗較窄，暫時收起）": " (hidden while the window is narrow)",
-    "檔名欄自動使用剩下的寬度。視窗較窄時，「速度，剩餘」會先收起。": "The name column takes the remaining width. In a narrow window, \"Speed, left\" is hidden first.",
+    "檔名欄自動使用剩下的寬度。視窗較窄時，會先收起「狀態」，「速度，剩餘」最後才收起。": "The name column takes the remaining width. In a narrow window, \"Status\" is hidden first and \"Speed, left\" last.",
     "已依「{0}」排序，下載順序也跟著改變": "Sorted by \"{0}\". Files download in this order",
     "（只排這一次）": " (sorted once)",
     "已改成您排的順序。按「{0}」標題可以恢復先到期的先下載": "Now in your own order. Click the \"{0}\" heading to go back to earliest expiry first",
@@ -606,7 +658,7 @@ EN = {
     "7za.exe 是精簡版，不能解 rar。請安裝完整的 7-Zip（{0}）": "7za.exe is a reduced version that cannot extract rar. Install the full 7-Zip ({0})",
 }
 TABLES = {"zh": {}, "en": EN}
-ONE = re.compile(r"\b1 (file|link|part|password|second|day|time)s\b")
+ONE = re.compile(r"\b1 (file|link|part|password|second|minute|thread|day|time|tab|item)s\b")
 
 
 def use(mode):

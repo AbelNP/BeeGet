@@ -1,7 +1,10 @@
 """解壓縮途中結束程式：詢問的內容，以及下次開啟時清掉暫存資料夾。"""
+import json
 import os
 import stat
 import time
+
+import pytest
 
 import engine as E
 import extractor as X
@@ -9,37 +12,52 @@ import main as M
 from test_ui import fill, window  # noqa: F401
 
 
-def test_sweep_removes_only_unfinished_folders(tmp_path):
-    keep = [".解壓縮中-", ".解壓縮中-1234567", ".解壓縮中-1234abcd-2", ".解壓縮中-1234ABCZ", ".備份-1234abcd", "解壓縮中-1234abcd", "照片", ".解壓縮中-99999999"]
-    for name in [*keep, ".解壓縮中-1234abcd"]:
-        (tmp_path / name).mkdir()
-        (tmp_path / name / "a.txt").write_text("x")
-    os.chmod(tmp_path / ".解壓縮中-1234abcd" / "a.txt", stat.S_IREAD)      # 唯讀的也要能刪
-    (tmp_path / ".解壓縮中-00000000").write_text("file")
-    (tmp_path / "照片" / ".解壓縮中-11111111").mkdir()                       # 只看第一層
-    X.stages.add(".解壓縮中-99999999")                                      # 這次正在用的
+@pytest.fixture
+def journal(tmp_path, monkeypatch):
+    f = tmp_path / "stages.json"
+    monkeypatch.setattr(X, "journal", f)
+    return lambda *paths: f.write_text(json.dumps([str(p) for p in paths]), encoding="utf-8")
+
+
+def folder(p, text="x"):
+    p.mkdir(parents=True)
+    (p / "a.txt").write_text(text)
+    return p
+
+
+def test_sweep_removes_only_what_was_recorded(tmp_path, journal):
+    mine, other = folder(tmp_path / ".解壓縮中-1234abcd"), folder(tmp_path / ".解壓縮中-0000abcd")       # other：名稱相同但不是 BeeGet 建立的
+    os.chmod(mine / "a.txt", stat.S_IREAD)                      # 唯讀的也要能刪
+    now, odd = folder(tmp_path / ".解壓縮中-99999999"), folder(tmp_path / "照片")
+    away = tmp_path / "gone" / ".解壓縮中-22222222"             # 外接硬碟沒有接上
+    journal(mine, now, odd, away, tmp_path / ".解壓縮中-33333333")
+    X.stages.add(now.name)
     try:
-        assert X.sweep([str(tmp_path), str(tmp_path / "gone")]) == 1
+        assert X.sweep(X.unfinished()) == 1
     finally:
-        X.stages.discard(".解壓縮中-99999999")
-    assert {p.name for p in tmp_path.iterdir()} == {*keep, ".解壓縮中-00000000"}
-    assert (tmp_path / "照片" / ".解壓縮中-11111111").exists()
+        X.stages.discard(now.name)
+    assert not mine.exists() and other.exists() and now.exists() and odd.exists()
+    assert str(away) in X._noted() and str(mine) not in X._noted()
 
 
-def test_sweep_looks_where_archives_are_extracted(window, tmp_path):  # noqa: F811
-    fill(window, "a1")
-    e, other = window.engine, tmp_path / "other"
-    t = e.tasks[0]
-    t.folder = str(tmp_path / "dl")
-    e.unzip["folder"] = str(other)
-    left = [t.path.parent / ".解壓縮中-1234abcd", other / ".解壓縮中-abcd1234"]
-    for p in left:
-        p.mkdir(parents=True)
+def test_broken_journal_deletes_nothing(tmp_path, journal):
+    kept = folder(tmp_path / ".解壓縮中-1234abcd")
+    for text in ("", "{", "[1, null]", '{"a": 1}'):
+        X.journal.write_text(text)
+        assert X.unfinished() == [] and X.sweep(X.unfinished()) == 0
+    assert kept.exists()
+
+
+def test_engine_sweeps_on_start(tmp_path):
+    left = folder(tmp_path / "disk" / ".解壓縮中-1234abcd")
+    e = E.Engine(tmp_path / "tasks.json"); e.timer.stop()
+    X.journal.write_text(json.dumps([str(left)]), encoding="utf-8")
     e.sweep_stages()
     end = time.time() + 5
-    while any(p.exists() for p in left) and time.time() < end:
+    while left.exists() and time.time() < end:
         time.sleep(0.01)
-    assert not any(p.exists() for p in left)
+    assert not left.exists()
+    e.shutdown()
 
 
 def test_exit_question_mentions_both(window, monkeypatch):  # noqa: F811
