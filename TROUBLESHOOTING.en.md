@@ -78,7 +78,7 @@ While the "Add downloads" window is open, new links go straight into it without 
 
 ### I don't want the countdown
 
-Click "Always ask me first" during the countdown, or clear "Download right away without asking" in "Options".
+During the countdown, select "From now on, ask me in the window first". The window opens the next time you copy a link. To drop the current links too, click "Cancel". Or clear "Download right away without asking" in "Options".
 
 ### The countdown is too fast
 

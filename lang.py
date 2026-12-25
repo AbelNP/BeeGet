@@ -378,8 +378,8 @@ EN = {
     "這些設定之後都能在「選項」修改。": "You can change all of this later in Options.",
     "以後直接下載，不用再開這個視窗": "From now on, download right away without this window",
     "按「加入下載」後生效。之後複製連結會倒數 {0} 秒再自動加入，可以取消，也能在「選項」改回來": "Takes effect when you click \"Add to queue\". Copied links are then added after a {0}-second countdown that you can cancel. You can change this back in Options",
-    "以後都先讓我確認": "Always ask me first",
-    "關閉「直接下載」，並打開新增視窗。之後可以在「選項」再開啟": "Turns off downloading without asking and opens the Add downloads window. You can turn it on again in Options",
+    "以後先開視窗讓我確認，不要直接下載": "From now on, ask me in the window first",
+    "這次照樣處理，下次複製連結才會先打開新增視窗。也能在「選項」改回來": "This time goes on as usual. The Add downloads window opens the next time you copy a link. You can change it back in Options",
     "開始使用": "Get started",
     # ---- 提醒、復原、斷網
     "檔案快到期時提醒（要有填到期日）": "Remind me before files expire (needs an expiry date)",

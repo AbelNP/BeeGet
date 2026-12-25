@@ -944,7 +944,7 @@ class SevenButton(QPushButton):
 
 class Toast(QWidget):
     """螢幕正中間的小提示：倒數後自動開始下載，不搶走目前視窗的焦點。滑鼠移上去時暫停倒數，也可以拖到旁邊。"""
-    go = Signal(); edit = Signal(); cancel = Signal(); ask = Signal()
+    go = Signal(); edit = Signal(); cancel = Signal()
 
     def __init__(self):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
@@ -952,20 +952,22 @@ class Toast(QWidget):
         box = QVBoxLayout(self); box.setContentsMargins(18, 14, 18, 14); box.setSpacing(8)
         self.title = QLabel(objectName="section", wordWrap=True); self.hint = QLabel(objectName="hint", wordWrap=True)
         box.addWidget(self.title); box.addWidget(self.hint)
+        self.always = QCheckBox(tr("以後先開視窗讓我確認，不要直接下載"))      # 和新增視窗的「以後直接下載」是一對
+        self.always.setToolTip(tr("這次照樣處理，下次複製連結才會先打開新增視窗。也能在「選項」改回來"))
+        box.addWidget(self.always)
         self.b_go, self.b_edit, self.b_cancel = QPushButton(tr("立即開始")), QPushButton(tr("修改…")), QPushButton(tr("取消"))
         row = QHBoxLayout(); row.addStretch()
         for b, signal in ((self.b_go, self.go), (self.b_edit, self.edit), (self.b_cancel, self.cancel)):
             b.clicked.connect(lambda _=False, signal=signal: signal.emit())
             row.addWidget(b)
         box.addLayout(row)
-        self.b_ask = QPushButton(tr("以後都先讓我確認"), objectName="link", toolTip=tr("關閉「直接下載」，並打開新增視窗。之後可以在「選項」再開啟"))
-        self.b_ask.clicked.connect(lambda: self.ask.emit())
-        row.insertWidget(0, self.b_ask)
         self.timer = QTimer(self, interval=1000, timeout=self.tick)
         self.setFixedWidth(460)
 
     def begin(self, text, hint):
         """開始或重新倒數。"""
+        if not self.isVisible():
+            self.always.setChecked(False)
         self.text, self.left = text, AUTO_WAIT
         self.hint.setText(hint)
         self.show_left()
@@ -973,7 +975,7 @@ class Toast(QWidget):
         self.appear()
 
     def buttons(self, on):
-        for b in (self.b_go, self.b_edit, self.b_cancel, self.b_ask):
+        for b in (self.b_go, self.b_edit, self.b_cancel, self.always):
             b.setVisible(on)
 
     def sample(self):
@@ -1033,10 +1035,16 @@ class AddDialog(QDialog):
     """新增下載。非強制視窗：可以一邊開著，一邊在瀏覽器複製連結與密碼。"""
     submitted = Signal()
     dropped = Signal()                  # 按了取消，內容已經清掉
-    SIZES = {False: QSize(760, 610), True: QSize(680, 470)}     # 預設大小：{是否收起更多設定: 大小}
-    PW_WIDTH = 200
+    SIZES = {False: QSize(500, 600), True: QSize(500, 500)}     # 預設大小：{是否收起更多設定: 大小}。連結的長度固定，不用太寬
+    PW_WIDTH = 170
 
     def __init__(self, settings, vault):
+        if lang.now == "en":            # 英文的字比較長
+            self.SIZES = {k: QSize(560, v.height()) for k, v in self.SIZES.items()}
+        if not settings.contains("add_slim"):       # 以前記住的寬度換成新的一次，之後自己拉的照樣記住
+            for key in ("add_size", "add_size_compact", "add_pw_width"):
+                settings.remove(key)
+            settings.setValue("add_slim", True)
         self.pinned = settings.value("add_top", True, bool)
         super().__init__(None, Qt.Window | (Qt.WindowStaysOnTopHint if self.pinned else Qt.Widget))
         self.compact = settings.value("add_compact", True, bool)      # True 時收起「更多設定」
@@ -1056,7 +1064,8 @@ class AddDialog(QDialog):
         head = QHBoxLayout()
         self.hint = QLabel(tr("壓縮檔沒有密碼就留空。連結需要下載密碼時，加入後按清單上的「輸入密碼」"), wordWrap=True)
         self.hint.setMinimumWidth(130)
-        head.addWidget(self.hint, 1); head.addStretch()
+        box.addWidget(self.hint)
+        head.addStretch()
         for b in (self.eye, b_paste, b_del, self.b_pin):
             head.addWidget(b)
         for b in (self.eye, b_paste, b_del, self.b_mode, self.b_pin):
@@ -1281,8 +1290,8 @@ class AddDialog(QDialog):
     def captions(self, width=None):
         """視窗窄的時候，按鈕只顯示圖示，也不顯示說明文字。"""
         words, width = tr("顯示密碼") + tr("貼上") + tr("移除選取"), width or self.width()
-        text = width >= self.fontMetrics().horizontalAdvance(words) + 480   # 英文比較長
-        self.hint.setVisible(width >= 560)
+        text = width >= self.fontMetrics().horizontalAdvance(words) + 300   # 英文比較長
+        self.hint.setVisible(width >= 460)
         shown = self.eye.isChecked()
         for b, kind, name, tip, words in (
                 (self.eye, "eye", tr("隱藏密碼") if shown else tr("顯示密碼"), "", text),
@@ -2610,7 +2619,8 @@ class HistoryDialog(QDialog):
         t.verticalHeader().hide(); t.setShowGrid(False); t.setTabKeyNavigation(False)
         t.setSelectionBehavior(QTableWidget.SelectRows); t.setEditTriggers(QTableWidget.NoEditTriggers)
         box.addWidget(t, 1)
-        self.about = QPlainTextEdit(readOnly=True); self.about.setFixedHeight(156)
+        self.about = QPlainTextEdit(readOnly=True)
+        self.about.setFixedHeight(4 * self.about.fontMetrics().lineSpacing() + 24)     # 多半只有三、四行；比較多時捲動
         box.addWidget(self.about)
         self.total = QLabel(objectName="hint")
         box.addWidget(self.total)
@@ -2998,8 +3008,7 @@ class MainWindow(QMainWindow):
         self.items, self.auto, self.start_at = {}, False, None
         self.why_ask = ""               # 開啟了直接下載，這次卻先打開視窗的原因
         self.toast = Toast()
-        self.toast.go.connect(self.auto_go); self.toast.edit.connect(self.open_adder); self.toast.cancel.connect(self.auto_cancel)
-        self.toast.ask.connect(self.auto_off)
+        self.toast.go.connect(self.auto_go); self.toast.edit.connect(self.auto_edit); self.toast.cancel.connect(self.auto_cancel)
         seven.done.connect(self.on_seven)
         self.vault.on_fail = self.password_not_saved
         engine.on_save_fail = self.history_not_saved
@@ -4038,6 +4047,7 @@ class MainWindow(QMainWindow):
         d.auto = False
         if d.ok.isEnabled():
             self.submit(auto=True)
+            self.ask_next_time()
         else:                                   # 例如儲存資料夾無效，要使用者處理
             self.open_adder()
 
@@ -4048,16 +4058,22 @@ class MainWindow(QMainWindow):
         """倒數時關閉了「直接下載」或「自動偵測」：不送出，改到新增視窗確認。"""
         self.open_adder().say(tr("已關閉直接下載。連結還在這裡，要下載請按「加入下載」"), "amber")
 
-    def auto_off(self):
-        """不習慣倒數：關閉「直接下載」，這批連結改到新增視窗確認。"""
-        self.settings.setValue("auto", False)
-        self.tell_empty()
+    def ask_next_time(self):
+        """倒數時勾選了「以後先開視窗讓我確認」：這次處理完才關閉「直接下載」。"""
+        if self.toast.always.isChecked():
+            self.toast.always.setChecked(False)
+            self.settings.setValue("auto", False)
+            self.tell_empty()
+
+    def auto_edit(self):
+        self.ask_next_time()
         self.open_adder()
 
     def auto_cancel(self):
         self.toast.stop()
         self.adder.auto = False
         self.adder.reject()
+        self.ask_next_time()
 
     def on_seven(self, ok):
         """裝好 7-Zip 後，把之前因為沒有程式而沒解開的壓縮檔解開。"""

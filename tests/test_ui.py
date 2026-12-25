@@ -5,7 +5,7 @@ import time
 
 import httpx
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QSettings
+from PySide6.QtCore import QCoreApplication, QEvent, QSettings, QSize
 
 import engine as E
 import main as M
@@ -414,10 +414,10 @@ def test_add_window_remembers_size(window):
 def test_more_settings(window):
     window.add(LINK_A)
     d = window.adder
-    assert d.compact and d.width() == 680 and d.folder.isVisible() and not d.start_row.isVisible() and not d.brief.text()
+    assert d.compact and d.width() == 500 and d.folder.isVisible() and not d.start_row.isVisible() and not d.brief.text()
     d.resize(700, 420)
     d.b_mode.click()
-    assert d.width() == 760 and d.start_row.isVisible() and d.exp_row.isVisible() and not d.when.isVisible()
+    assert d.width() == 500 and d.start_row.isVisible() and d.exp_row.isVisible() and not d.when.isVisible()
     d.manual.setChecked(True); d.has_exp.setChecked(True)
     assert not d.brief.text()
     d.resize(740, 560)
@@ -556,7 +556,7 @@ def test_sizes_can_be_reset(window):
     d = window.adder
     d.resize(600, 480); d.pw_width = 100; d.hide(); window.resize(900, 500)
     window.default_sizes()
-    assert d.width() == 680 and d.pw_width == 200 and not window.settings.contains("add_size")
+    assert d.width() == 500 and d.pw_width == 170 and not window.settings.contains("add_size")
     assert window.width() == max(440, min(1080, window.screen().availableGeometry().width()))
 
 
@@ -822,3 +822,17 @@ def test_speed_graph_words(window):
     window.settings.setValue("busy_slow", True); window.busy_now = True; assert window.slowed()
     window.settings.setValue("busy_slow", False); assert not window.slowed()
     window.quick = "slow"; assert window.slowed(); window.quick = ""
+
+
+def test_old_wide_add_window_shrinks_once(window):
+    s = window.settings; s.remove("add_slim"); s.setValue("add_size_compact", QSize(700, 480)); s.setValue("add_pw_width", 260)
+    d = M.AddDialog(s, window.vault); assert (d.width(), d.pw_width) == (500, 170)
+    d.show(); d.resize(640, 520); d.hide()
+    again = M.AddDialog(s, window.vault); assert (again.width(), again.height()) == (640, 520)          # 之後自己拉的照樣記住
+
+
+def test_links_fit_in_the_add_window(window):
+    window.add(LINK_A); d = window.adder
+    d.add_pairs([("https://transfer.it/t/WmMwWQMmWWQM", "")] + [("https://transfer.it/t/" + c * 12, "") for c in "bcdefgh"]); M.QApplication.processEvents()
+    link = d.table.fontMetrics().horizontalAdvance("https://transfer.it/t/WmMwWQMmWWQM")
+    assert link + 16 <= d.table.columnWidth(0) <= link * 1.4 and d.hint.isVisible() and d.eye.text()

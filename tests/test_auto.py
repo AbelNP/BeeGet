@@ -303,10 +303,17 @@ def test_turn_on_from_the_add_window(w):
 
 
 def test_turn_off_from_the_countdown(w):
-    w.on_copied(A); w.on_copied("demo-1234"); w.toast.b_ask.click(); d = w.adder
-    assert not w.settings.value("auto", False, bool) and not w.toast.isVisible() and not w.calls
-    assert d.isVisible() and d.pairs() == [(A, "demo-1234")] and not d.direct.isHidden()
-    d.reject(); w.on_copied(B); assert d.isVisible() and not w.toast.isVisible()
+    on = lambda: w.settings.value("auto", False, bool)
+    w.on_copied(A); w.toast.always.setChecked(True); w.on_copied("demo-1234"); assert on() and w.toast.isVisible() and w.toast.always.isChecked()       # 複製密碼後還記得
+    count(w); assert w.calls == [[(A, "")]] and dict(w.vault.reading) == {A: "demo-1234"} and not on() and not w.toast.isVisible()          # 這次照樣下載，下次才先問
+    w.on_copied(B); d = w.adder; assert d.isVisible() and not w.toast.isVisible() and not d.direct.isHidden()
+    d.reject()
+    for button in ("b_edit", "b_cancel"):
+        w.settings.setValue("auto", True); w.on_copied(B); assert not w.toast.always.isChecked()
+        w.toast.always.setChecked(True); getattr(w.toast, button).click()
+        assert not on() and w.adder.isVisible() is (button == "b_edit") and len(w.calls) == 1
+        w.adder.reject()
+    w.settings.setValue("auto", True); w.on_copied(B); w.toast.always.setChecked(True); w.toast.always.setChecked(False); w.toast.b_cancel.click(); assert on()        # 又取消勾選
 
 
 @pytest.mark.parametrize("on", [False, True])
@@ -325,7 +332,7 @@ def test_update_check_after_quit_shows_nothing(w, monkeypatch):
     w.quitting = False; w.on_news("9.9.9", False); assert len(seen) == 2
 
 
-@pytest.mark.parametrize("button", ["b_go", "b_edit", "b_cancel", "b_ask"])
+@pytest.mark.parametrize("button", ["b_go", "b_edit", "b_cancel"])
 def test_every_countdown_button_closes_it(w, button):
     w.on_copied(A); w.toast.timer.setInterval(1000); getattr(w.toast, button).click()
     assert not w.toast.isVisible() and not w.toast.timer.isActive()
