@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (QInputDialog, QApplication, QTextBrowser, QCheckB
                                QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListView, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
                                QPushButton, QRadioButton, QSlider, QSpinBox, QSplitter, QStackedWidget,
-                               QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTabWidget, QTableView, QTableWidget, QTableWidgetItem, QTimeEdit,
+                               QStyle, QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTabWidget, QTableView, QTableWidget, QTableWidgetItem, QTimeEdit,
                                QAbstractItemView, QToolBar, QToolTip, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 import extractor
@@ -736,7 +736,7 @@ class ProgressDelegate(CellDelegate):
             p.setBrush(QColor(color("blue" if t.x == "run" else t.color if isinstance(t, Group) else "red" if t.x == "fail" else STATE_COLOR[t.state])))
             p.drawRoundedRect(QRectF(bar.left(), bar.top(), max(8, bar.width() * frac), 8), 4, 4)
         p.setPen(QColor(color("text")))
-        p.drawText(QRectF(bar.right(), r.top(), 46, r.height()), Qt.AlignRight | Qt.AlignVCenter, "" if t.x == "run" and not t.x_pct else f"{pct}%")
+        p.drawText(QRectF(bar.right(), r.top(), 46, r.height()), Qt.AlignRight | Qt.AlignVCenter, "" if t.x == "run" and t.status == tr("解壓縮中") else f"{pct}%")
         p.restore()
 
 
@@ -2867,8 +2867,7 @@ class AgainDialog(QDialog):
 
 class HistoryDialog(QDialog):
     """下載過的檔案，可以搜尋；上方顯示統計。"""
-    SIZES = {0: QSize(900, 480), 1: QSize(900, 600)}       # 統計、下載紀錄
-    KEYS = {0: "stats_size", 1: "history_size_1"}         # 記住大小的設定名稱
+    SIZE, KEY = QSize(900, 600), "records_size"      # 統計和下載紀錄一樣大，切換時視窗不會跳動；KEY 是記住大小的設定名稱
     ROWS = 1000                         # 一次最多顯示幾筆，太多時請使用者縮小範圍
     QUICK = 300                         # 紀錄不超過這個數量時，邊打字邊搜尋
 
@@ -2958,39 +2957,17 @@ class HistoryDialog(QDialog):
         self.b_link.clicked.connect(lambda: QGuiApplication.clipboard().setText("\n".join(self.links(self.chosen()))))
         self.b_open.clicked.connect(self.show_file); self.b_del.clicked.connect(self.delete); self.b_all.clicked.connect(self.clear)
         t.doubleClicked.connect(lambda ix: self.edit_purpose() if ix.column() == 1 else self.show_file())
-        self.tab = tab
-        parent.settings.remove("history_size_0")            # 以前較大的統計視窗，不再使用
-        self.let_shrink(tab)
-        self.resize(self.size_of(tab))
-        self.tabs.currentChanged.connect(self.fit)
+        for old in ("history_size_0", "history_size_1", "stats_size"):      # 以前兩頁分開記，不再使用
+            parent.settings.remove(old)
+        size = parent.settings.value(self.KEY, self.SIZE)
+        size = size if isinstance(size, QSize) and size.isValid() else self.SIZE
+        self.resize(size.boundedTo(self.screen().availableGeometry().size()))
         self.finished.connect(lambda _: self.keep_size())
         close.clicked.connect(self.accept)
         self.fill()
 
-    def size_of(self, tab):
-        """這一頁上次的大小，或預設大小；不超出螢幕。"""
-        size = self.parent().settings.value(self.KEYS[tab], self.SIZES[tab])
-        size = size if isinstance(size, QSize) and size.isValid() else self.SIZES[tab]
-        return size.boundedTo(self.screen().availableGeometry().size())
-
-    def let_shrink(self, tab):
-        """看統計時，不讓比較寬的下載紀錄把視窗撐大。"""
-        rule = QSizePolicy.Preferred if tab else QSizePolicy.Ignored
-        self.tabs.widget(1).setSizePolicy(rule, rule)
-        self.layout().activate()
-
     def keep_size(self):
-        self.parent().settings.setValue(self.KEYS[self.tab], self.size())
-
-    def fit(self, tab):
-        """切換分頁時換成那一頁的大小，中心位置不變，也不會跑出螢幕。"""
-        self.keep_size()
-        self.tab = tab
-        middle, area = self.geometry().center(), self.screen().availableGeometry()
-        self.let_shrink(tab)
-        self.resize(self.size_of(tab))
-        spot = middle - self.rect().center()
-        self.move(max(area.left(), min(spot.x(), area.right() - self.width())), max(area.top() + 32, min(spot.y(), area.bottom() - self.height())))
+        self.parent().settings.setValue(self.KEY, self.size())
 
     def show_span(self, span):
         self.parent().settings.setValue("stats_span", span)
@@ -4734,8 +4711,7 @@ class MainWindow(QMainWindow):
 
     def default_sizes(self):
         """主視窗、新增視窗、統計與下載紀錄都回到預設大小，主視窗移到螢幕中間。"""
-        for key in HistoryDialog.KEYS.values():
-            self.settings.remove(key)
+        self.settings.remove(HistoryDialog.KEY)
         self.showNormal()
         area = self.screen().availableGeometry()
         self.resize(self.SIZE.boundedTo(area.size()))

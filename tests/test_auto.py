@@ -434,15 +434,17 @@ def test_reads_several_links_at_once(monkeypatch):
     got.clear(); e.analyze([], None, "/x"); time.sleep(.1); QApplication.processEvents(); assert got == [([], [])]
 
 
-def test_history_window_size_per_tab(w):
-    w.settings.setValue("history_size_0", M.QSize(700, 460))             # 以前記住的大小不再使用
+def test_history_window_is_one_size(w):
+    w.settings.setValue("stats_size", M.QSize(700, 460))                # 以前兩頁分開記的大小不再使用
     d = M.HistoryDialog(w, w.engine, 0); d.show(); QApplication.processEvents()
-    area = d.screen().availableGeometry().size(); small = d.size(); assert small == M.QSize(900, 480).boundedTo(area)
-    d.tabs.setCurrentIndex(1); assert d.size() == M.QSize(900, 600).boundedTo(area)
-    d.tabs.setCurrentIndex(0); assert d.size() == small
-    d.resize(740, 500); d.reject()
-    assert M.HistoryDialog(w, w.engine, 0).size() == M.QSize(740, 500)
-    w.default_sizes(); assert M.HistoryDialog(w, w.engine, 0).size() == small         # 恢復預設視窗大小
+    normal, spot = d.size(), d.pos()
+    assert normal == M.QSize(900, 600).boundedTo(d.screen().availableGeometry().size())
+    for tab in (1, 0, 1):
+        d.tabs.setCurrentIndex(tab); QApplication.processEvents()
+        assert d.size() == normal and d.pos() == spot                   # 切換時不跳動
+    d.resize(790, 520); size = d.size(); d.reject()
+    assert M.HistoryDialog(w, w.engine, 0).size() == M.HistoryDialog(w, w.engine, 1).size() == size
+    w.default_sizes(); assert M.HistoryDialog(w, w.engine, 0).size() == normal         # 恢復預設視窗大小
 
 
 # ---------- 讀取途中先加入 ----------

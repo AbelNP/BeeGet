@@ -504,7 +504,7 @@ EN = {
     "已加入，等待開始": "Added, waiting to be started", "已暫停，下次會從中斷處繼續": "Paused. Continues from here next time",
     "已到下載時段的結束時間，下個時段自動繼續": "Daily hours ended. Continues automatically next time",
     "磁碟空間不足，還差 {0:.2f} GB，清出空間後自動開始": "Not enough disk space, {0:.2f} GB more needed. Starts once you free some up",
-    "開始解壓縮": "Extracting", "（{0} 個分割檔）": " ({0} parts)",
+    "開始解壓縮（{0}）": "Extracting with {0}", "（{0} 個分割檔）": " ({0} parts)",
     "解壓縮失敗：{0}": "Extraction failed: {0}", "這個分割檔不屬於同一套，沒有用到，已保留": "This part belongs to another set. It was not used and has been kept",
     "解壓縮完成：{0}": "Extracted to {0}", "無法確認用到哪些分割檔，已保留壓縮檔": "Could not tell which parts were used, so the archives were kept",
     "已刪除壓縮檔": "Archive deleted", "無法移到資源回收筒": "Could not move to the Recycle Bin", "壓縮檔已移到資源回收筒": "Archive moved to the Recycle Bin",

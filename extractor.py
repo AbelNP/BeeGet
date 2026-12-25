@@ -782,7 +782,7 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
     reserve：磁碟要保留多少位元組不使用
     level：解壓縮強度 quiet（安靜）／normal（一般）／full（全速）
     flat：直接解到 dest_parent，不另外建立同名資料夾；clash 改為逐一套用在同名的檔案和資料夾
-    info：傳入 guard（函式，回傳目的地裡屬於其他任務的名稱，小寫，不能覆蓋）；解完後寫入 own（結果沒有併入原有的資料夾）、files（見 files_in）
+    info：可以傳入 using（函式，選好程式時呼叫，參數是種類、名稱和版本）、guard（函式，回傳目的地裡屬於其他任務的名稱，小寫，不能覆蓋）；解完後寫入 own（結果沒有併入原有的資料夾）、files（見 files_in）
           和 instead（改用了哪一種程式，沒有改就沒有）
     """
     first = Path(volumes[0])
@@ -795,6 +795,9 @@ def extract(tool, volumes, dest_parent, passwords, clash, stop, progress=None, r
     info = {} if info is None else info
     if not mine or Path(tool).parent != Path(mine[0]).parent:
         info["instead"] = kind                  # 沒有用使用者選的那個程式
+    if "using" in info:
+        v = file_version(tool)
+        info["using"](kind, f"{kind} {v[0]}.{v[1]:02d}" if v else kind)
     guard = info.get("guard", set)              # 函式：放到正式位置前要再問一次，解壓縮途中可能有新加入的任務
     if clash == "overwrite" and not flat and dest.name.lower() in guard():
         clash = "rename"                        # 那個資料夾裡有其他任務的檔案

@@ -394,6 +394,7 @@ class Task:
     x_unsure: bool = False           # 無法確認用到哪些分割檔，清理壓縮檔時要略過
     x_need: int = 0
     x_pct: int = 0
+    x_kind: str = ""                 # 正在用哪一種程式解；WinRAR 視窗版不會回報進度
     checking: bool = False           # 下載好了，正在驗證或等著驗證；不占用下載名額
     v_pct: int = 0
     pw_tries: int = 0
@@ -421,8 +422,8 @@ class Task:
     @property
     def plain_status(self):
         if self.state == DONE and self.x:
-            if self.x == "run":             # WinRAR 視窗版不會回報進度
-                return tr("解壓縮 {0}%", self.x_pct) if self.x_pct else tr("解壓縮中")
+            if self.x == "run":             # 還不知道用哪個程式，或用不會回報進度的 WinRAR 時，不能顯示 0%
+                return tr("解壓縮 {0}%", self.x_pct) if self.x_pct or self.x_kind not in ("", extractor.WINRAR) else tr("解壓縮中")
             return tr(self.x_note if self.x == "fail" else self.X_TEXT[self.x])
         if self.lock and self.state != FAIL:
             return tr("下載密碼錯誤") if self.lock == "wrong" else tr("需要下載密碼")
@@ -1609,10 +1610,13 @@ class Engine(QObject):
             self.worked, self.x_cancel = True, False
             self.x_group, self.x_stop, self.x_begin = g, threading.Event(), time.time()
             for o in g:
-                o.x, o.x_pct, o.toil = "run", 0, 0.0
-            t.say(tr("開始解壓縮") + (tr("（{0} 個分割檔）", len(g)) if len(g) > 1 else ""))
+                o.x, o.x_pct, o.toil, o.x_kind = "run", 0, 0.0, ""
             args = (u["tool"], [str(o.path) for o in g], self.x_parent(t), [*own, *common], u["clash"], self.x_stop)
-            self.x_info = {"guard": lambda g=g: self._neighbours(g)}
+            def using(kind, name, g=g):         # 會在解壓縮的執行緒裡呼叫
+                for o in g:
+                    o.x_kind = kind
+                g[0].say(tr("開始解壓縮（{0}）", name) + (tr("（{0} 個分割檔）", len(g)) if len(g) > 1 else ""))
+            self.x_info = {"guard": lambda g=g: self._neighbours(g), "using": using}
             self.x_turn = turn
             self.x_thread = threading.Thread(target=self._x_work, args=(g, args), daemon=True)
             self.x_thread.start()

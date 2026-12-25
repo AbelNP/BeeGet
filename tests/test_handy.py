@@ -283,3 +283,31 @@ def test_clean_up_only_what_was_picked(window, tmp_path, monkeypatch):  # noqa: 
     monkeypatch.setattr(M, "run_beside", lambda d: M.QDialog.Rejected)
     window.clear_left()
     assert len(gone) == 1
+
+
+# ---------- 解壓縮剛開始就顯示 0%，並寫出用哪個程式 ----------
+@pytest.mark.parametrize("kind, status", [(X.SEVEN, "解壓縮 0%"), (X.RAR, "解壓縮 0%"), (X.WINRAR, "解壓縮中"), ("", "解壓縮中")])
+def test_extraction_starts_at_zero(window, kind, status):  # noqa: F811
+    fill(window, "a1")
+    t = window.engine.tasks[0]
+    t.state, t.x, t.x_kind = E.DONE, "run", kind
+    assert t.status == status
+    t.x_pct = 7
+    assert t.status == "解壓縮 7%"
+
+
+def test_log_names_the_program(tmp_path, window, monkeypatch):  # noqa: F811
+    from test_review import seven
+    volumes = seven(monkeypatch, tmp_path, lambda: None)
+    monkeypatch.setattr(X, "file_version", lambda p: (25, 1))
+    fill(window, "a1 a2")
+    e = window.engine
+    e.timer.stop(); e.unzip.update(on=True, tool="7z", folder=str(tmp_path / "out"))
+    for t, f in zip(e.tasks, volumes):
+        t.folder, t.parts, t.state, t.size, t.done, t.x = str(tmp_path), [X.Path(f).name], E.DONE, 1, 1, "wait"
+        t.bare = True
+    e._extract_next()
+    end = time.time() + 5
+    while e.x_group and time.time() < end:
+        M.QApplication.processEvents(); time.sleep(0.01)
+    assert e.tasks[0].x == "ok" and any(x == "開始解壓縮（7-Zip 25.01）（2 個分割檔）" for _, x in e.tasks[0].log), e.tasks[0].log
