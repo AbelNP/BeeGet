@@ -313,7 +313,7 @@ def test_every_option_is_saved_and_reloaded(window):
     """每個選項改成非預設值，存檔後重開視窗都要還在。"""
     s = window.settings
     d = M.OptionsDialog(window, s, window.vault)
-    boxes = {k: v for k, v in vars(d).items() if isinstance(v, M.QCheckBox) and v.isEnabled() and k not in ("news", "startup", "watch")}
+    boxes = {k: v for k, v in vars(d).items() if isinstance(v, M.QCheckBox) and v.isEnabled() and k not in ("news", "startup", "watch", "off_now")}
     combos = {k: v for k, v in vars(d).items() if isinstance(v, M.QComboBox) and k != "tool"}
     for w in boxes.values():
         w.setChecked(not w.isChecked())
@@ -510,7 +510,7 @@ def test_retry_button_in_the_list(window, monkeypatch):
     b.state, b.fail = E.FAIL, "連結已過期"
     c.state, c.x, c.x_note = E.DONE, "fail", "解壓密碼錯誤"
     assert [M.remedy(t) for t in (a, b, c)] == ["retry", "", "password"]
-    window.tree.setCurrentItem(window.tree.topLevelItem(6)); window.engine.changed.emit(); window.show(); window.resize(1160, 700)
+    window.tree.setCurrentItem(window.tree.topLevelItem(7)); window.engine.changed.emit(); window.show(); window.resize(1160, 700)
     M.QApplication.processEvents()
     started, asked = [], []
     monkeypatch.setattr(window.engine, "start", started.append)
@@ -520,7 +520,7 @@ def test_retry_button_in_the_list(window, monkeypatch):
     press(a, False); assert not started
     press(a, True); assert started == [[a]]
     press(b, True); assert len(started) == 1
-    window.tree.setCurrentItem(window.tree.topLevelItem(7)); press(c, True); M.QApplication.processEvents()
+    window.tree.setCurrentItem(window.tree.topLevelItem(8)); press(c, True); M.QApplication.processEvents()
     assert asked == [[c]]
 
 

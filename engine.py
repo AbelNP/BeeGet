@@ -185,7 +185,13 @@ def when_text(ts):
     return f"{then:%m-%d %H:%M}"
 
 
+def moving(t):
+    """搬到儲存資料夾途中的暫存檔。"""
+    return t.final.with_name(f"{t.parts[-1]}.{t.handle}.part")
+
+
 LEFT = re.compile(r".+\.[A-Za-z0-9_-]{8}\.part")      # 下載中的暫存檔：檔名.檔案代碼.part，見 Task.part
+FAST_KEEP = 10 * GB               # 比較快的硬碟通常是系統磁碟，至少留這麼多
 MAX_CHECKING = 20               # 同時有幾個在等驗證時，先不要再開始新的下載
 ROUTES = 3                      # 有幾種下載方式，見 Client.source
 
@@ -384,6 +390,11 @@ class Task:
     old: str = ""                    # 換下來的舊檔案，等主執行緒移到資源回收筒
     pw_bad: str = ""                 # 下載途中先驗證密碼的結果：wrong（不對）、none（需要密碼但沒有）、ok，空字串是還沒驗證或無法判斷
     x_want: str = ""                 # 重新下載時選的：yes（完成後解壓縮）、no（不要）；空字串照選項
+    home: str = ""                   # 使用者選的儲存資料夾；有值時，目前先放在比較快的硬碟（folder），完成後才搬過去
+    haul: str = ""                   # 搬到儲存資料夾：wait、run、space（空間不足）、error，空字串是不用搬或還沒輪到
+    h_pct: int = 0
+    h_why: str = ""                  # 不能搬的原因
+    h_next: float = 0.0              # 最早什麼時候再試
     rar: str = ""                    # 從開頭讀到的加密資料，見 text_of；空字串是還沒讀過
     # 解壓縮狀態：空字串、parts（等分割檔）、wait、run、ok、skip、hold（等空間）、fail
     x: str = ""
@@ -406,7 +417,7 @@ class Task:
 
     SAVED = ("link", "xh", "handle", "key", "size", "folder", "parts", "token", "expiry", "uploaded", "state",
              "x", "x_note", "x_dir", "x_need", "held", "start_at", "join",
-             "title", "bare", "batch", "lock", "fail", "warned", "x_why", "memo", "message", "x_own", "swap", "x_want", "ended", "x_unsure", "fresh", "rar")
+             "title", "bare", "batch", "lock", "fail", "warned", "x_why", "memo", "message", "x_own", "swap", "x_want", "ended", "x_unsure", "fresh", "rar", "home")
     X_TEXT = {"parts": "等其他分割檔", "wait": "等待解壓縮", "ok": "已解壓縮", "skip": "未解壓縮", "hold": "等待空間"}
 
     @property
@@ -421,6 +432,8 @@ class Task:
 
     @property
     def plain_status(self):
+        if self.state == DONE and self.haul:
+            return tr("搬移中 {0}%", self.h_pct) if self.haul == "run" else tr({"wait": "等待搬移", "space": "等待空間"}.get(self.haul, "無法搬移"))
         if self.state == DONE and self.x:
             if self.x == "run":             # 還不知道用哪個程式，或用不會回報進度的 WinRAR 時，不能顯示 0%
                 return tr("解壓縮 {0}%", self.x_pct) if self.x_pct or self.x_kind not in ("", extractor.WINRAR) else tr("解壓縮中")
@@ -441,6 +454,11 @@ class Task:
         return self.state == FAIL and any(self.fail in (x, tr(x)) for x in HOPELESS)
 
     @property
+    def needy(self):
+        """要使用者處理才會繼續：失敗、缺密碼或密碼不對、空間不足。"""
+        return bool(self.state == FAIL or self.lock or self.alarm or self.note == "等待空間" or self.state == DONE and (self.x in ("fail", "hold") or self.haul in ("space", "error")))
+
+    @property
     def alarm(self):
         """還沒解壓縮就知道密碼不行：狀態要改成紅字。"""
         return self.pw_bad in ("wrong", "none") and not self.lock and (
@@ -455,7 +473,7 @@ class Task:
     @property
     def why(self):
         """需要處理的完整原因；沒有問題時是空字串。"""
-        return tr(self.fail) if self.state == FAIL else self.x_why if self.state == DONE and self.x in ("fail", "skip", "hold", "parts") else ""
+        return tr(self.fail) if self.state == FAIL else self.h_why if self.state == DONE and self.haul in ("space", "error") else self.x_why if self.state == DONE and self.x in ("fail", "skip", "hold", "parts") else ""
 
     @property
     def name(self):
@@ -469,6 +487,16 @@ class Task:
     @property
     def path(self):
         return Path(self.folder).joinpath(*self.parts)
+
+    @property
+    def goal(self):
+        """使用者選的儲存資料夾；先放在比較快的硬碟時，和 folder 不同。"""
+        return self.home or self.folder
+
+    @property
+    def final(self):
+        """最後的位置。"""
+        return Path(self.goal).joinpath(*self.parts)
 
     @property
     def part(self):
@@ -502,6 +530,7 @@ class Task:
 class Engine(QObject):
     links_checked = Signal(dict)     # {連結: (結果, 說明)}，結果為 ok／gone／unknown
     check_progress = Signal(int, int, int, int)     # 檢查連結的進度：(檢查完幾個, 共幾個, 已失效, 無法確認)
+    doubt = Signal()                 # 第一次要直接刪除壓縮檔，等使用者決定
     bad_password = Signal(object)    # 下載途中先驗證，發現密碼不對或沒有密碼的任務
     site_changed = Signal()          # 網站回應格式和預期不同
     analyzed = Signal(list, list)    # (任務清單, [(連結, 原因, 種類)]，種類為 password／gone／retry)
@@ -513,6 +542,7 @@ class Engine(QObject):
     _analysis_ready = Signal(int, list, list)  # 背景結果先在主執行緒再次確認批次
     _finished = Signal(object, object, str)     # (任務, 停止旗標, 結果狀態)
     _x_finished = Signal(object)
+    _hauled = Signal(object, object)            # (任務, 新的檔名或例外)
     _checked = Signal(dict)
     _online = Signal()
     _answer = Signal(object, object)            # (要呼叫的函式, 背景工作的結果)
@@ -537,6 +567,9 @@ class Engine(QObject):
         self._scan = 0               # 讀取連結的批次編號，取消時加一
         self._awake = None
         self.unzip = {"on": False, "tool": "", "scope": "all", "folder": "", "after": "keep", "clash": "rename"}
+        self.fast = ""               # 先下載到這個比較快的硬碟，完成後再放到儲存資料夾；空字串是不使用
+        self.h_task, self.h_turn, self.h_thread, self.h_stop = None, None, None, threading.Event()     # 正在搬到儲存資料夾的任務
+        self.carry = []              # 已經從清單移除，但還沒搬到儲存資料夾的
         self.passwords_for = lambda t: ([], [])     # 由介面提供：(這個檔案的密碼, 常用密碼)
         self.lock = threading.Lock() # 保護任務的 stop 與 note，暫停後背景執行緒不能再改
         self.worked = False          # 上次檢查之後有沒有處理過任務
@@ -583,7 +616,7 @@ class Engine(QObject):
         self._analysis_ready.connect(self._deliver_analysis, Qt.QueuedConnection)
         self._progress.connect(self._deliver_progress)
         self._arrived.connect(self._deliver_arrived)
-        self._finished.connect(self._on_finished)
+        self._finished.connect(self._on_finished); self._hauled.connect(self._on_hauled)
         self._x_finished.connect(self._on_extracted)
         self._checked.connect(self._on_checked)
         self._online.connect(self._on_online)
@@ -595,7 +628,7 @@ class Engine(QObject):
     # ---------- 讀取連結 ----------
     def allocate(self, batch, taken=()):
         """整批換到新的資料夾：所有檔案都不能和磁碟、其他任務或 taken 裡的路徑衝突。只在主執行緒呼叫。"""
-        used = {str(t.path).lower() for t in self.tasks if t not in batch} | set(taken)
+        used = {str(p).lower() for t in self.tasks if t not in batch for p in (t.path, t.final)} | set(taken)
         first = batch[0]
         base = first.title or "transfer" if first.bare else re.sub(r" \(\d+\)$", "", first.parts[0])
         inner = [t.parts if t.bare else t.parts[1:] for t in batch]
@@ -852,6 +885,10 @@ class Engine(QObject):
         self.leaving += [t for t in tasks if t.busy]
         if any(t in self.x_group for t in tasks):
             self.x_stop.set()
+        if purge and self.h_task in tasks:
+            self.h_stop.set()                   # 要刪除檔案，不用再搬
+        if not purge:
+            self.carry += [t for t in tasks if t.state == DONE and t.home]
         self.tasks = [t for t in self.tasks if t not in tasks]
         self.next_save = 0.0                    # 重要的變動馬上存，不等下一輪
         self._fill()
@@ -864,8 +901,9 @@ class Engine(QObject):
                 continue                        # 已經重新加入
             self.tasks.insert(min(i, len(self.tasks)), t)
             n += 1
-            if t in self.leaving:
-                self.leaving.remove(t)
+            for held in (self.leaving, self.carry):
+                if t in held:
+                    held.remove(t)
             self.purge = [p for p in self.purge if p[0] is not t]
             if t.state == RUN:
                 t.state, t.note, t.speed = WAIT, "", 0
@@ -914,8 +952,10 @@ class Engine(QObject):
         busy = [t.thread for t in (*self.tasks, *self.leaving) if t.busy]        # 剛移除的可能還沒停下來
         for t in (*self.tasks, *self.leaving):
             t.stop.set()
-        self.x_stop.set()
+        self.x_stop.set(); self.h_stop.set()
         extractor.pause.clear()
+        if self.h_thread:
+            busy.append(self.h_thread)
         if self.x_thread:
             busy.append(self.x_thread)
         end = time.monotonic() + 3
@@ -937,7 +977,7 @@ class Engine(QObject):
 
     def working(self):
         """正在驗證或解壓縮的，中斷就要從頭來。"""
-        return [t for t in self.tasks if t.state == RUN and t.note in ("驗證中", "驗證暫停") or t in self.x_group]
+        return [t for t in self.tasks if t.state == RUN and t.note in ("驗證中", "驗證暫停") or t in self.x_group or t is self.h_task]
 
     def _put_back(self, t):
         """停下來，改回等待中；之後會從中斷處繼續。"""
@@ -961,7 +1001,7 @@ class Engine(QObject):
 
     def _fill(self):
         for t in self.tasks:
-            if t.state == WAIT and t.note != "等待空間":
+            if t.state == WAIT and t.note not in ("等待空間", "等前面的處理完"):
                 t.note = "" if self.allowed else "暫時停止" if self.hold_why == "paused" else "等待接電源" if self.hold_why == "battery" else "等待時段"
         self.space_short = 0
         if not self.allowed or self.last_lap:
@@ -997,6 +1037,11 @@ class Engine(QObject):
             if room <= 0:
                 break
             if t.state == WAIT and not t.busy and str(t.part).lower() not in parts:     # 剛暫停的要等舊執行緒結束
+                if not self._stage(t):
+                    if t.note != "等前面的處理完":
+                        t.note = "等前面的處理完"
+                        t.say(tr("比較快的硬碟快滿了，等前面的檔案處理完再開始"))
+                    continue
                 if short := self._short_for(t):
                     if t.note != "等待空間":
                         t.note = "等待空間"
@@ -1050,7 +1095,7 @@ class Engine(QObject):
         if self.stats_dirty and now >= self.next_stats:
             self.next_stats = now + 60
             self.save_stats()
-        awake = active or bool(self.x_group) or self.keep_awake
+        awake = active or bool(self.x_group) or bool(self.h_task) or self.keep_awake
         if os.name == "nt" and awake != self._awake:    # 下載期間不自動睡眠
             ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if awake else 0x80000000)
             self._awake = awake
@@ -1133,7 +1178,7 @@ class Engine(QObject):
         return Path(path).anchor.lower()
 
     def x_parent(self, t):
-        return self.unzip["folder"] or str(t.path.parent)
+        return self.unzip["folder"] or str(t.final.parent)
 
     def sweep_stages(self):
         """開啟程式後，在背景清掉上次解壓縮到一半留下的暫存資料夾。"""
@@ -1168,6 +1213,183 @@ class Engine(QObject):
             if g[0].x in ("wait", "run") and self.drive(self.x_parent(g[0])) == d:
                 need += g[0].x_need or int(sum(o.size for o in g) * GROWTH)
         return max(0, need + self.reserve - self.free(t.folder))
+
+    # ---------- 先下載到比較快的硬碟 ----------
+    def can_fast(self, t):
+        """t 還沒開始，可以先下載到比較快的硬碟：兩邊是不同的硬碟，而且原本的位置沒有已經下載的部分。"""
+        return bool(self.fast and not t.home and not t.lock and not t.done and not t.exists and t.state in (WAIT, PAUSE)
+                    and self.drive(self.fast) != self.drive(t.folder) and not there(t.path) and not there(t.part))
+
+    def via_fast(self, g):
+        return bool(g[0].home) or all(self.can_fast(t) for t in g)
+
+    def _stage(self, t):
+        """要開始下載 t：決定先放到比較快的硬碟，還是直接下載到儲存資料夾。回傳 False 表示先等一下。
+
+        分割檔要整套放得下才放過去，否則每一套都只下載一部分，誰也不能解壓縮，就會卡住。
+        """
+        if t.home:
+            if t.done or there(Path(t.folder).anchor):
+                return True
+            t.folder, t.home = t.home, ""       # 那顆硬碟不見了
+            t.look_at_disk()
+            return True
+        if not self.can_fast(t):
+            return True
+        g = self.group_of(t)
+        if not all(self.can_fast(o) for o in g):
+            return True
+        here, need = [o for o in (*self.tasks, *self.carry) if o.home], sum(o.size for o in g)
+        free = self.free(self.fast) - max(self.reserve, FAST_KEEP)
+        left = free - sum(o.size - o.done for o in here if o.state != DONE)
+        if need <= left:
+            for o in g:
+                o.home, o.folder = o.folder, str(Path(self.fast) / o.xh)
+            t.say(tr("先下載到 {0}，完成後再放到 {1}", self.fast, t.home))
+            return True
+        moving_on = any(o.state in (RUN, WAIT) or o.x in ("wait", "run") or o.haul not in ("space", "error") and self._settled(o) for o in here)
+        if moving_on and need <= free + sum(min(o.done, o.size) for o in here):
+            return False                        # 前面的處理完就放得下
+        t.say(tr("比較快的硬碟放不下，直接下載到儲存資料夾"))
+        return True
+
+    def _settled(self, t):
+        """已經不用留在比較快的硬碟：不用解壓縮、解好了，或解不了要等使用者處理。"""
+        if not t.home or t.state != DONE or t.busy or t in self.x_group or t.x_note == "ask":
+            return False
+        g = self.group_of(t) if t in self.tasks else [t]
+        if t.x == "wait":
+            return not all(o.home for o in g)       # 同一套有的已經搬走了：全部搬到一起才能解
+        if t.x != "parts":
+            return t.x in ("", "ok", "skip", "fail")
+        return all(o.state == DONE for o in g) and (not self.complete(g) or all(o.x_tried == len(g) for o in g))      # 缺少的分割檔不在清單裡
+
+    def _haul_next(self):
+        """把處理好的檔案從比較快的硬碟搬到儲存資料夾，一次一個。"""
+        ready = [t for t in (*self.tasks, *self.carry) if t.home]
+        for t in ready:
+            if t is not self.h_task:
+                t.haul = "" if not self._settled(t) else t.haul or "wait"
+        if self.h_task or self.last_lap or extractor.pause.is_set() or self.hold_why in ("paused", "battery"):
+            return
+        for t in ready:
+            if not t.haul or time.monotonic() < t.h_next:
+                continue
+            if not there(t.path):               # 解壓縮後已經刪除，沒有東西要搬
+                self._settle(t)
+                continue
+            if self.free(t.home) < t.size + self.reserve:
+                if t.haul != "space":
+                    t.say(tr("儲存資料夾的空間不足，清出空間後自動搬過去"))
+                t.haul, t.h_why, t.h_next = "space", tr("檔案已經下載好，暫時放在 {0}。儲存資料夾清出空間後，會自動搬過去。", t.path.parent), time.monotonic() + 5
+                continue
+            turn = self.turns.grab({self.drive(t.home)})
+            if not turn:
+                continue
+            t.haul, t.h_pct, t.h_why, self.worked = "run", 0, "", True
+            self.h_task, self.h_turn, self.h_stop = t, turn, threading.Event()
+            self.h_thread = threading.Thread(target=self._haul_work, args=(t, self.h_stop), daemon=True)
+            self.h_thread.start()
+            break
+        self.carry = [t for t in self.carry if t.home]
+
+    def _haul_work(self, t, stop):
+        try:
+            result = self._haul(t, stop)
+        except (Stopped, OSError) as e:
+            result = e
+        except Exception as e:
+            log.error("haul", e)
+            result = e
+        try:
+            self._hauled.emit(t, result)
+        except RuntimeError:
+            pass                                # 程式正在結束
+
+    def _haul(self, t, stop):
+        """複製到儲存資料夾，寫完才換成正式的名稱，最後刪除原本的。回傳檔名。"""
+        src, dst, temp = t.path, t.final, moving(t)
+
+        def check():
+            while extractor.pause.is_set() and not stop.wait(0.2):
+                pass
+            if stop.is_set():
+                raise Stopped
+        os.makedirs(long_path(dst.parent), exist_ok=True)
+        if there(dst):                          # 上次搬好了，還沒刪除原本的就結束程式；或別人放了同名的檔案
+            same = size_of(dst) == t.size and os.path.isfile(long_path(dst))
+            if same:
+                with open(long_path(dst), "rb") as f:
+                    same = not t.size or verify(f, t.key, check)
+            if not same:
+                dst = next(p for n in range(2, 10000) if not there(p := dst.with_name(f"{dst.stem} ({n}){dst.suffix}")))
+        if not there(dst):
+            try:
+                with open(long_path(src), "rb") as a, open(long_path(temp), "wb") as b:
+                    n = 0
+                    while data := a.read(8 << 20):
+                        check()
+                        b.write(data)
+                        n += len(data)
+                        t.h_pct = min(100, n * 100 // max(1, t.size))
+                    b.flush(); os.fsync(b.fileno())
+                if n != t.size:
+                    raise OSError(tr("檔案大小不對"))
+                extractor.mark_from_web(temp.parent, [temp.name])
+                os.rename(long_path(temp), long_path(dst))
+            except BaseException:
+                try:
+                    os.remove(long_path(temp))
+                except OSError:
+                    pass
+                raise
+        for n in range(5):                      # 防毒軟體可能正在掃描
+            try:
+                os.remove(long_path(src))
+                break
+            except FileNotFoundError:
+                break
+            except OSError as e:
+                if n == 4:
+                    log.error("remove hauled file", e)
+                time.sleep(0.4)
+        return dst.name
+
+    def _on_hauled(self, t, result):
+        self.turns.leave(self.h_turn)
+        self.h_task, self.h_turn = None, None
+        self._free.clear()
+        self.next_save = 0.0
+        if isinstance(result, Stopped):
+            t.haul = "wait"
+        elif isinstance(result, Exception):
+            why = getattr(result, "strerror", None) or str(result)
+            if t.haul != "error" or t.h_why != why:
+                t.say(tr("無法搬到儲存資料夾：{0}。會自動再試", why))
+            t.haul, t.h_why, t.h_next = "error", tr("檔案已經下載好，暫時放在 {0}。無法搬到儲存資料夾：{1}。會自動再試。", t.path.parent, why), time.monotonic() + 30
+        else:
+            old = str(t.path)
+            t.parts = [*t.parts[:-1], result]
+            row = self.history.get(t.id)
+            self._settle(t)
+            if row and len(row) > 3 and row[3] == old:
+                row[3] = str(t.path)
+                self.save_history()
+            t.say(tr("已搬到儲存資料夾"))
+        self._fill()
+        self._extract_next()
+
+    def _settle(self, t):
+        """不再使用比較快的硬碟，空的資料夾一起收掉。"""
+        up, top = t.path.parent, Path(t.folder)
+        t.folder, t.home, t.haul, t.h_why, t.h_next = t.home, "", "", "", 0.0
+        self.next_save = 0.0
+        while up == top or top in up.parents:
+            try:
+                os.rmdir(long_path(up))         # 不是空的，系統不會刪
+            except OSError:
+                break
+            up = up.parent
 
     def pause_extract(self, on):
         """有人在用電腦時先停住解壓縮，離開後從原處繼續。"""
@@ -1313,6 +1535,19 @@ class Engine(QObject):
     def _plan(self, todo):
         where, down, full, peak = {}, {}, {}, {}
         for g in self.groups(todo):
+            if self.via_fast(g):                    # 只算儲存資料夾；比較快的硬碟放不下時會自動等待
+                size, home = sum(t.size for t in g), self.drive(g[0].goal)
+                where.setdefault(home, g[0].goal)
+                zipped = self.will_extract(g[0])
+                if zipped:
+                    dst = self.drive(self.x_parent(g[0]))
+                    where.setdefault(dst, self.x_parent(g[0]))
+                    full[dst] = full.get(dst, 0) + (g[0].x_need or int(size * GROWTH))
+                else:
+                    down[home] = down.get(home, 0) + size
+                if not zipped or self.unzip["after"] != "delete" or self.unzip.get("ask"):
+                    full[home] = full.get(home, 0) + size
+                continue
             src = self.drive(g[0].folder)
             where.setdefault(src, g[0].folder)
             size, left = sum(t.size for t in g), sum(t.size - t.done for t in g)
@@ -1323,7 +1558,7 @@ class Engine(QObject):
             out = g[0].x_need or int(size * GROWTH)
             dst = self.drive(self.x_parent(g[0]))
             where.setdefault(dst, self.x_parent(g[0]))
-            if dst == src and self.unzip["after"] == "delete":
+            if dst == src and self.unzip["after"] == "delete" and not self.unzip.get("ask"):
                 full[src] += max(0, out - size)                 # 解完就刪，只留較大的那一份
                 peak[src] = max(peak.get(src, 0), min(out, size))   # 正在解的那一組，兩份同時存在
             else:
@@ -1340,7 +1575,7 @@ class Engine(QObject):
         by = {}
         for t in tasks:
             v = extractor.volume_of(t.name)
-            home = (t.folder.lower(), t.join) if t.join else (t.xh, t.folder.lower(), *t.inside)
+            home = (t.goal.lower(), t.join) if t.join else (t.xh, t.goal.lower(), *t.inside)
             key = (home, v[0]) if v else id(t)
             by.setdefault(key, []).append((v[1] or 1 if v else 1, t))
         out = []
@@ -1367,7 +1602,7 @@ class Engine(QObject):
         for g in self.groups(self.tasks):
             if all(t.x == "parts" and t.state == DONE for t in g):
                 if kind := extractor.volume_of(g[0].name):
-                    by.setdefault((g[0].folder.lower(), kind[0]), []).append(g)
+                    by.setdefault((g[0].goal.lower(), kind[0]), []).append(g)
         out = []
         for gs in by.values():
             merged = sorted((t for g in gs for t in g), key=lambda t: extractor.volume_of(t.name)[1] or 1)
@@ -1518,7 +1753,7 @@ class Engine(QObject):
 
     def can_again(self, t):
         """可以重新下載：已經下載完，而且沒有在解壓縮。"""
-        return t.state == DONE and not t.lock and not t.busy and t.x not in ("run", "wait") and t not in self.x_group
+        return t.state == DONE and not t.lock and not t.busy and not t.home and t.x not in ("run", "wait") and t not in self.x_group
 
     def whole_sets(self, tasks):
         """tasks 有沒有包含每一套分割檔的全部；只有一部分時，新檔案不能改名或換資料夾，否則無法解壓縮。"""
@@ -1553,7 +1788,7 @@ class Engine(QObject):
     def _number(self, t):
         """改成「檔名 (2).zip」這種沒有人用的名稱。"""
         stem, ext = os.path.splitext(re.sub(r" \(\d+\)(?=(\.[^.]*)?$)", "", t.parts[-1]))
-        used = {str(o.path).lower() for o in self.tasks if o is not t}
+        used = {str(p).lower() for o in self.tasks if o is not t for p in (o.path, o.final)}
         for n in range(2, 10000):
             p = t.path.with_name(f"{stem} ({n}){ext}")
             if not there(p) and str(p).lower() not in used and not there(p.with_name(f"{p.name}.{t.handle}.part")):
@@ -1590,6 +1825,7 @@ class Engine(QObject):
         self._extract_next()
 
     def _extract_next(self):
+        self._haul_next()
         if self.x_group:
             return
         resting = self.rest_until()
@@ -1601,7 +1837,9 @@ class Engine(QObject):
                 self.extract([o for o in g if o.x == "parts"][:1])
             if t.x != "wait" or resting or self.last_lap or extractor.pause.is_set() or self.hold_why in ("paused", "battery"):
                 continue
-            turn = self.turns.grab({self.drive(self.x_parent(t)), *(self.drive(o.folder) for o in g)})
+            if any(o.haul for o in g):
+                continue                        # 正在搬，搬完再解
+            turn = self.turns.grab({self.drive(self.x_parent(t)), *(self.drive(o.folder) for o in g if not o.home)})      # 比較快的硬碟可以同時下載和驗證，不用輪流
             if not turn:
                 continue                        # 硬碟正在驗證或清理，等它做完
             own, common = self.passwords_for(t)
@@ -1628,7 +1866,7 @@ class Engine(QObject):
         root, out = Path(self.x_parent(g[0])), set()
         for t in list(self.tasks):              # 會在解壓縮的執行緒裡呼叫
             if t not in g and not t.lock:
-                for p in (t.path, t.part):
+                for p in (t.path, t.part, t.final):
                     if root in p.parents:
                         out.add(p.relative_to(root).parts[0].lower())
         return out
@@ -1711,6 +1949,11 @@ class Engine(QObject):
         how = self.x_cfg["after"]
         if how == "keep":
             return
+        if how == "delete" and self.unzip.get("ask"):       # 第一次直接刪除前先問；還沒回答就先留著
+            for t in g:
+                t.x_note = "ask"
+                t.say(tr("還沒刪除壓縮檔，等你決定"))
+            return self.doubt.emit()
         for t in g:
             try:
                 if how == "delete":
@@ -1722,6 +1965,10 @@ class Engine(QObject):
             except OSError as e:
                 t.say(tr("壓縮檔沒有刪除：{0}", e.strerror or e))
         self._free.clear()
+
+    def doubtful(self):
+        """已經解壓縮成功，等使用者決定要不要直接刪除的壓縮檔。"""
+        return [t for t in (*self.tasks, *self.leaving) if t.state == DONE and t.x == "ok" and t.x_note == "ask"]
 
     def spent(self):
         """已經解壓縮成功、解開的檔案也還在，可以清理的壓縮檔；回傳 (任務, 因為無法確認而略過幾個)。"""
@@ -1735,11 +1982,11 @@ class Engine(QObject):
         folders：要找的儲存資料夾，連同裡面幾層；keep：剛移除、還能復原的任務，不算沒有用。
         """
         def parts():
-            return {os.path.normcase(str(t.part)) for t in (*self.tasks, *self.leaving, *(p[0] for p in self.purge), *keep) if not t.lock}
+            return {os.path.normcase(str(p)) for t in (*self.tasks, *self.leaving, *self.carry, *(p[0] for p in self.purge), *keep) if not t.lock for p in (t.part, moving(t))}
         used, out, seen = parts(), {}, set()
         line = [(Path(f), 1 if Path(f) == Path(Path(f).anchor) else 4) for f in folders if f]         # 磁碟機根目錄只看第一層，不要掃描整顆硬碟
         line += [(Path(str(r[3])).parent, 1) for r in list(self.history.values()) if len(r) > 3 and r[3]]
-        line += [(t.path.parent, 1) for t in list(self.tasks) if not t.lock]
+        line += [(p.parent, 1) for t in list(self.tasks) if not t.lock for p in (t.path, t.final)]
         while line and len(seen) < 20000 and not self.closing.is_set():
             folder, depth = line.pop()
             if (key := os.path.normcase(str(folder)), depth) in seen:
@@ -2018,7 +2265,7 @@ class Engine(QObject):
         for key in ("expiry", "uploaded", "start_at", "ended"):      # 日期壞了只清掉日期，任務要留著
             setattr(t, key, sane_time(getattr(t, key)))
         if not (names and numbers and t.state in (WAIT, RUN, PAUSE, DONE, FAIL)
-                and all(isinstance(x, str) for x in (t.link, t.xh, t.handle, t.folder, t.x, t.memo, t.message))):
+                and all(isinstance(x, str) for x in (t.link, t.xh, t.handle, t.folder, t.home, t.x, t.memo, t.message))):
             raise ValueError("bad fields")
         t.message = unlock_text(t.message)
         if t.rar != "-" and not lock_of(t.rar):

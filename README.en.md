@@ -1,10 +1,12 @@
-<p align="center"><img src="docs/en-main.png" width="900" alt="BeeGet main window"></p>
+<p align="center"><img src="docs/en-intro.gif" width="900" alt="BeeGet in action: copy links and passwords, early password check, verification, automatic extraction, scheduled downloads"></p>
 
 # BeeGet
 
 [繁體中文](README.md) ｜ **English**
 
 A Windows download manager for [transfer.it](https://transfer.it). Copy a link to queue it, resume after interruptions, and extract archives automatically.
+
+<p align="center"><img src="docs/en-main.png" width="900" alt="BeeGet main window"></p>
 
 > Unofficial. Not affiliated with transfer.it or MEGA. Screenshots show sample data.
 
@@ -19,7 +21,7 @@ A Windows download manager for [transfer.it](https://transfer.it). Copy a link t
 - **Download again**: right-click a damaged or deleted file to fetch it again; the old file is replaced only after the new one is verified
 - **Resume and verify**: downloads wait when the network drops and continue when it is back, even after a restart, and every file is checked for integrity
 - **Expiry order**: files that expire first download first; those due within 3 days are shown in red, with a reminder
-- **Automatic extraction**: uses 7-Zip or WinRAR (and switches to 7-Zip when the chosen program cannot open a file), handles passwords and split archives, and deletes the archive afterwards by default (you can keep it or use the Recycle Bin instead). You can limit CPU use and rest the drive between archives
+- **Automatic extraction**: uses 7-Zip or WinRAR (and switches to 7-Zip when the chosen program cannot open a file), handles passwords and split archives, and deletes the archive afterwards by default (it asks the first time; you can keep it or use the Recycle Bin instead). You can limit CPU use and rest the drive between archives
 - **Disk space checks**: estimates the space needed, including extraction, before downloading, tells you whether the whole list will fit, and always keeps an amount you choose free. Waits when space runs low and continues once you free some up
 - **Scheduling**: start at a set time, download only within daily hours, slow down during the day, start with Windows, and shut down, sleep or hibernate when everything is done
 - **Link check**: find expired or deleted links before a scheduled download runs. Scheduled files and older links are checked regularly on their own
@@ -28,7 +30,9 @@ A Windows download manager for [transfer.it](https://transfer.it). Copy a link t
 - **Helpful warnings**: shows when downloads should finish, and warns you before using mobile data or saving large files to a FAT32 disk
 - **Pause for 1 hour**: pause or slow down from the notification area; downloads return to normal by themselves
 - **Hands-off**: download copied links without asking, slow down while you use the computer with a visible countdown, find archive passwords in the sender's message, install 7-Zip in one click
+- **Faster drive first**: when the save folder is on an external drive, download to an SSD first; files are then extracted or moved over automatically
 - **Remember what files are for**: write a purpose when you add a download; the sender's message and archive contents are kept too, and all of it is searchable
+- **Attention**: files that failed, need a password or ran out of space are collected in one place
 - **Manage the list**: search, move to the top, import and export links, and delete files along with their entries
 - **Download now**: right-click an urgent file to start it first, without changing the list order
 - **Finish, then exit**: when files are being verified or extracted, BeeGet can finish them and then close by itself
@@ -68,7 +72,7 @@ Automatic extraction needs [7-Zip](https://www.7-zip.org/) (free). You can insta
 The app is not code-signed and is packaged with PyInstaller, so Windows or antivirus software may warn about it or flag it by mistake. Make sure the file came from this project's Releases page, then compare its hash in PowerShell with `SHA256SUMS.txt` on the same page:
 
 ```
-Get-FileHash .\BeeGet-1.0.0-setup.exe
+Get-FileHash .\BeeGet-1.1.0-setup.exe
 ```
 
 If they differ, do not run it. You can also run the source code directly, as described below.

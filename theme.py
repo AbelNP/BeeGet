@@ -290,6 +290,8 @@ def _draw(kind, color):
             lines((5, 12), (19, 12))
         elif kind == "fail":
             lines((6, 6), (18, 18)); lines((18, 6), (6, 18))
+        elif kind == "todo":
+            p.drawEllipse(QRectF(3, 3, 18, 18)); lines((12, 7.5), (12, 12.5)); lines((12, 16.5), (12.1, 16.5))
         elif kind == "list":
             for y in (6, 12, 18):
                 lines((4, y), (4.1, y)); lines((9, y), (20, y))

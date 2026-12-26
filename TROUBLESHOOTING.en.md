@@ -286,7 +286,7 @@ Open "Startup apps" in Task Manager and check that BeeGet is not disabled. Work 
 
 ### The computer did not shut down when everything finished
 
-1. Turn on "When done: shut down" in the "Tools" menu. A yellow button then appears on the toolbar. It applies only once.
+1. Turn on "When done: shut down" in the "Tools" menu, or tick "This time," in Options. A yellow button then appears on the toolbar. It applies only once.
 2. By default the computer stays on if a file failed. Select "Do it even if some files failed" in "Options → Advanced → Schedule and speed" to change this.
 3. It also stays on while there are paused or scheduled files, links that need a password, or archives that are not extracted. The reason is shown in a notification and at the bottom of the window.
 4. If you chose hibernate and the computer does not support it, BeeGet shuts it down instead.
